@@ -5,7 +5,6 @@ import {
   ApplicationCommandOptionTypes,
   ApplicationCommandTypes,
   bot,
-  type CreateApplicationCommand,
   Interaction,
   InteractionResponseTypes,
   Message,
@@ -14,7 +13,7 @@ import {
 
 const { SuppressEmbeds, Ephemeral } = MessageFlags;
 
-const commands: CreateApplicationCommand[] = [{
+const commands = [{
   name: 'dl',
   description: 'chuckdl',
   type: ApplicationCommandTypes.ChatInput,
