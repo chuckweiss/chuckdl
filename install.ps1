@@ -8,6 +8,7 @@
 #   exit
 # }
 
+
 $ids = @(
   # 'DenoLand.Deno',      # Deno
   'yt-dlp.yt-dlp'       # yt-dlp
@@ -26,4 +27,3 @@ foreach ($id in $ids) { Install-Package $id }
 
 deno upgrade
 deno update --latest
-deno run start

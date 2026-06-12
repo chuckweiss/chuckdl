@@ -1,0 +1,82 @@
+[0m[32mTask[0m [0m[36mstart[0m deno run -A --env-file=.env ./main.ts
+Starting bot...
+Bot started
+---
+Downloading video from URL: 'https://youtube.com/shorts/0lKTdkY-mBY?is=AWJU2uuBo6cICxVe'
+---
+Extracting cookies from firefox
+Extracted 707 cookies from firefox
+[youtube] Extracting URL: https://youtube.com/shorts/0lKTdkY-mBY?is=AWJU2uuBo6cICxVe
+[youtube] 0lKTdkY-mBY: Downloading webpage
+[youtube] 0lKTdkY-mBY: Downloading tv downgraded player API JSON
+[youtube] 0lKTdkY-mBY: Downloading web creator client config
+[youtube] 0lKTdkY-mBY: Downloading player 445213fb-main
+[youtube] 0lKTdkY-mBY: Downloading web creator player API JSON
+[youtube] [jsc:deno] Solving JS challenges using deno
+[info] 0lKTdkY-mBY: Downloading 1 format(s): 721+251-20
+[download] Destination: C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\New Exotic is BROKEN.f721.mp4
+[download]   0.0% of   16.51MiB at  498.31KiB/s ETA 00:33[download]   0.0% of   16.51MiB at    1.46MiB/s ETA 00:11[download]   0.0% of   16.51MiB at    3.41MiB/s ETA 00:04[download]   0.1% of   16.51MiB at    4.87MiB/s ETA 00:03[download]   0.2% of   16.51MiB at    1.95MiB/s ETA 00:08[download]   0.4% of   16.51MiB at    2.62MiB/s ETA 00:06[download]   0.8% of   16.51MiB at    3.34MiB/s ETA 00:04[download]   1.5% of   16.51MiB at    4.90MiB/s ETA 00:03[download]   3.0% of   16.51MiB at    7.47MiB/s ETA 00:02[download]   6.1% of   16.51MiB at   12.21MiB/s ETA 00:01[download]  12.1% of   16.51MiB at   20.59MiB/s ETA 00:00[download]  24.2% of   16.51MiB at   34.29MiB/s ETA 00:00[download]  48.5% of   16.51MiB at   45.93MiB/s ETA 00:00[download]  59.0% of   16.51MiB at   52.42MiB/s ETA 00:00[download]  59.0% of   16.51MiB at  Unknown B/s ETA Unknown[download]  59.0% of   16.51MiB at  Unknown B/s ETA 00:02  [download]  59.0% of   16.51MiB at    6.39MiB/s ETA 00:01[download]  59.1% of   16.51MiB at   13.69MiB/s ETA 00:00[download]  59.2% of   16.51MiB at   28.30MiB/s ETA 00:00[download]  59.3% of   16.51MiB at   29.73MiB/s ETA 00:00[download]  59.7% of   16.51MiB at   48.17MiB/s ETA 00:00[download]  60.5% of   16.51MiB at   96.72MiB/s ETA 00:00[download]  62.0% of   16.51MiB at  108.91MiB/s ETA 00:00[download]  65.0% of   16.51MiB at  113.57MiB/s ETA 00:00[download]  71.1% of   16.51MiB at  108.73MiB/s ETA 00:00[download]  83.2% of   16.51MiB at  112.84MiB/s ETA 00:00[download] 100.0% of   16.51MiB at  101.97MiB/s ETA 00:00[download] 100% of   16.51MiB in 00:00:00 at 39.68MiB/s  
+[download] Destination: C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\New Exotic is BROKEN.f251-20.webm
+[download]   0.4% of  278.86KiB at  994.38KiB/s ETA 00:00[download]   1.1% of  278.86KiB at    2.91MiB/s ETA 00:00[download]   2.5% of  278.86KiB at    6.80MiB/s ETA 00:00[download]   5.4% of  278.86KiB at   14.57MiB/s ETA 00:00[download]  11.1% of  278.86KiB at   30.10MiB/s ETA 00:00[download]  22.6% of  278.86KiB at   24.51MiB/s ETA 00:00[download]  45.5% of  278.86KiB at   49.41MiB/s ETA 00:00[download]  91.4% of  278.86KiB at   99.21MiB/s ETA 00:00[download] 100.0% of  278.86KiB at   77.48MiB/s ETA 00:00[download] 100% of  278.86KiB in 00:00:00 at 4.29MiB/s   
+[Merger] Merging formats into "C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\New Exotic is BROKEN.webm"
+Deleting original file C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\New Exotic is BROKEN.f721.mp4 (pass -k to keep)
+Deleting original file C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\New Exotic is BROKEN.f251-20.webm (pass -k to keep)
+codec_name=av1
+profile=Main
+codec_tag_string=[0][0][0][0]
+level=9
+bit_rate=N/A
+---
+Starting encoding...
+---
+---
+Estimated current bitrate: 8888.4 kbps
+Calculated target bitrate (8888.4 kbps)
+---
+ffmpeg version 8.1.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers
+  built with gcc 15.2.0 (Rev13, Built by MSYS2 project)
+  configuration: --enable-gpl --enable-version3 --enable-static --disable-w32threads --disable-autodetect --enable-cairo --enable-fontconfig --enable-iconv --enable-gnutls --enable-lcms2 --enable-libxml2 --enable-gmp --enable-bzlib --enable-lzma --enable-libsnappy --enable-zlib --enable-librist --enable-libsrt --enable-libssh --enable-libzmq --enable-avisynth --enable-libbluray --enable-libcaca --enable-libdvdnav --enable-libdvdread --enable-sdl2 --enable-libaribb24 --enable-libaribcaption --enable-libdav1d --enable-libdavs2 --enable-libopenjpeg --enable-libquirc --enable-libuavs3d --enable-libxevd --enable-libzvbi --enable-liboapv --enable-libqrencode --enable-librav1e --enable-libsvtav1 --enable-libvvenc --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxavs2 --enable-libxeve --enable-libxvid --enable-libaom --enable-libjxl --enable-libsvtjpegxs --enable-libvpx --enable-mediafoundation --enable-libass --enable-frei0r --enable-libfreetype --enable-libfribidi --enable-libharfbuzz --enable-liblensfun --enable-libvidstab --enable-libvmaf --enable-libzimg --enable-amf --enable-cuda-llvm --enable-cuvid --enable-dxva2 --enable-d3d11va --enable-d3d12va --enable-ffnvcodec --enable-libvpl --enable-nvdec --enable-nvenc --enable-vaapi --enable-libshaderc --enable-vulkan --enable-libplacebo --enable-opencl --enable-libcdio --enable-openal --enable-libgme --enable-libmodplug --enable-libopenmpt --enable-libopencore-amrwb --enable-libmp3lame --enable-libshine --enable-libtheora --enable-libtwolame --enable-libvo-amrwbenc --enable-libcodec2 --enable-libilbc --enable-libgsm --enable-liblc3 --enable-libopencore-amrnb --enable-libopus --enable-libspeex --enable-libvorbis --enable-ladspa --enable-libbs2b --enable-libflite --enable-libmysofa --enable-librubberband --enable-libsoxr --enable-chromaprint --enable-whisper
+  libavutil      60. 26.101 / 60. 26.101
+  libavcodec     62. 28.101 / 62. 28.101
+  libavformat    62. 12.101 / 62. 12.101
+  libavdevice    62.  3.101 / 62.  3.101
+  libavfilter    11. 14.101 / 11. 14.101
+  libswscale      9.  5.101 /  9.  5.101
+  libswresample   6.  3.101 /  6.  3.101
+Input #0, matroska,webm, from 'C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\New Exotic is BROKEN.webm':
+  Metadata:
+    COMPATIBLE_BRANDS: iso6av01mp41
+    MAJOR_BRAND     : dash
+    MINOR_VERSION   : 0
+    ENCODER         : Lavf62.12.101
+  Duration: 00:00:19.00, start: 0.000000, bitrate: 7407 kb/s
+  Stream #0:0: Video: av1 (libdav1d) (Main), yuv420p(tv, bt709), 1080x1920 [SAR 1:1 DAR 9:16], 60 fps, 60 tbr, 1k tbn (default)
+    Metadata:
+      HANDLER_NAME    : ISO Media file produced by Google Inc.
+      DURATION        : 00:00:18.984000000
+  Stream #0:1(eng): Audio: opus, 48000 Hz, stereo, fltp (default)
+    Metadata:
+      DURATION        : 00:00:19.001000000
+Stream mapping:
+  Stream #0:0 -> #0:0 (av1 (libdav1d) -> hevc (hevc_nvenc))
+  Stream #0:1 -> #0:1 (opus (native) -> aac (native))
+Press [q] to stop, [?] for help
+Output #0, mp4, to 'C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e\18c1e3bffa3defca\f6f36bde11379989\New Exotic is BROKEN.mp4':
+  Metadata:
+    encoder         : Lavf62.12.101
+  Stream #0:0: Video: hevc (Main) (hvc1 / 0x31637668), yuv420p(tv, bt709, progressive), 406x720 [SAR 405:406 DAR 9:16], q=2-31, 8888 kb/s, 60 fps, 16k tbn (default)
+    Metadata:
+      encoder         : Lavc62.28.101 hevc_nvenc
+    Side data:
+      CPB properties: bitrate max/min/avg: 8888400/0/8888400 buffer size: 17776800 vbv_delay: N/A
+  Stream #0:1: Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)
+    Metadata:
+      encoder         : Lavc62.28.101 aac
+frame=   91 fps=0.0 q=17.0 size=    1792KiB time=00:00:01.44 bitrate=10131.4kbits/s speed=2.74x elapsed=0:00:00.52    frame=  327 fps=310 q=15.0 size=    6144KiB time=00:00:05.38 bitrate=9350.2kbits/s speed= 5.1x elapsed=0:00:01.05    frame=  560 fps=357 q=10.0 size=   10496KiB time=00:00:09.26 bitrate=9279.5kbits/s speed=5.91x elapsed=0:00:01.56    frame=  798 fps=384 q=4.0 size=   15104KiB time=00:00:13.23 bitrate=9350.3kbits/s speed=6.36x elapsed=0:00:02.07    frame= 1096 fps=422 q=15.0 size=   20736KiB time=00:00:18.19 bitrate=9334.0kbits/s speed=7.02x elapsed=0:00:02.59    [mp4 @ 0000028156f32e40] Starting second pass: moving the moov atom to the beginning of the file
+[out#0/mp4 @ 0000028156f34040] video:20837KiB audio:721KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.174321%
+frame= 1139 fps=431 q=12.0 Lsize=   21596KiB time=00:00:18.91 bitrate=9352.5kbits/s speed=7.15x elapsed=0:00:02.64    
+[aac @ 0000028158e06000] Qavg: 236.000
+---
+Finished processing. Final file size: 22113911 bytes
+---
+Deleting temp dir C:\Users\Charles\AppData\Local\Temp\chuckdl_26eb7dba6961c45e

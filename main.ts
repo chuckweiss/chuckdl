@@ -5,6 +5,7 @@ import {
   ApplicationCommandOptionTypes,
   ApplicationCommandTypes,
   bot,
+  type CreateApplicationCommand,
   Interaction,
   InteractionResponseTypes,
   Message,
@@ -13,45 +14,45 @@ import {
 
 const { SuppressEmbeds, Ephemeral } = MessageFlags;
 
-bot.events.ready = async ({ guilds }) => {
-  for (const guildId of guilds) {
-    await bot.helpers.upsertGuildApplicationCommands(guildId, [{
-      name: 'dl',
-      description: 'chuckdl',
-      type: ApplicationCommandTypes.ChatInput,
+const commands: CreateApplicationCommand[] = [{
+  name: 'dl',
+  description: 'chuckdl',
+  type: ApplicationCommandTypes.ChatInput,
+  options: [
+    {
+      name: 'video',
+      description: 'Produce a video file',
+      type: ApplicationCommandOptionTypes.SubCommand,
       options: [
         {
-          name: 'video',
-          description: 'Produce a video file',
-          type: ApplicationCommandOptionTypes.SubCommand,
-          options: [
-            {
-              name: 'url',
-              description: 'Fetch from URL',
-              type: ApplicationCommandOptionTypes.String,
-              required: true,
-            },
-          ],
-        },
-        {
-          name: 'gif',
-          description: 'Produce a gif',
-          type: ApplicationCommandOptionTypes.SubCommand,
-          options: [
-            {
-              name: 'url',
-              description: 'Fetch from URL',
-              type: ApplicationCommandOptionTypes.String,
-              required: true,
-            },
-          ],
+          name: 'url',
+          description: 'Fetch from URL',
+          type: ApplicationCommandOptionTypes.String,
+          required: true,
         },
       ],
-    }, {
-      name: 'bump',
-      type: ApplicationCommandTypes.Message,
-    }]);
-  }
+    },
+    {
+      name: 'gif',
+      description: 'Produce a gif',
+      type: ApplicationCommandOptionTypes.SubCommand,
+      options: [
+        {
+          name: 'url',
+          description: 'Fetch from URL',
+          type: ApplicationCommandOptionTypes.String,
+          required: true,
+        },
+      ],
+    },
+  ],
+}, {
+  name: 'bump',
+  type: ApplicationCommandTypes.Message,
+}];
+
+bot.events.ready = async () => {
+  await bot.helpers.upsertGlobalApplicationCommands(commands);
 };
 
 bot.events.interactionCreate = (interaction: Interaction) => {
@@ -61,6 +62,11 @@ bot.events.interactionCreate = (interaction: Interaction) => {
       interaction.token,
       {
         type: InteractionResponseTypes.DeferredChannelMessageWithSource,
+        // type: InteractionResponseTypes.ChannelMessageWithSource,
+        // data: {
+        //   content: 'Processing...',
+        //   flags: MessageFlags.Ephemeral | MessageFlags.Loading,
+        // },
       },
     );
 
@@ -81,6 +87,9 @@ bot.events.interactionCreate = (interaction: Interaction) => {
     //   content: "This is a followup message after waiting.",
     // });
 
+    // await Promise.all([
+    //   dl.interactionCreate(interaction),
+    // ]);
     await Promise.all([
       dl.interactionCreate(interaction),
     ]);
@@ -88,7 +97,7 @@ bot.events.interactionCreate = (interaction: Interaction) => {
     .catch(async (err) => {
       if (!(err instanceof Error)) return;
 
-      if (err.message.length < 2000) {
+      if (err.message.length > 1980) {
         throw err;
       }
 
