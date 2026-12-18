@@ -18,7 +18,12 @@ const SHARE_VARIABLES = [
 const DEFAULTS = {
   codec: 'h265',
   logFile: 'chuckdl.log',
+  /** A gigabyte under the 10 GB that R2 stores for free. */
+  limitGb: 9,
 } as const;
+
+/** Gigabytes as Cloudflare counts them. */
+const GIGABYTE = 1_000_000_000;
 
 /** Problems found so far. Parsers append to it and fall back, so one pass finds them all. */
 type Problems = string[];
@@ -50,6 +55,18 @@ const parseVideoOrigin = (text: string, problems: Problems): string | undefined 
   return undefined;
 };
 
+/**
+ * How much the bucket may hold. At least a gigabyte, so that the largest video the bot stores
+ * (500 MiB) always fits once older ones have made way.
+ */
+const parseLimit = (env: Env, problems: Problems): number => {
+  const text = read(env, 'R2_LIMIT_GB');
+  const gigabytes = text === undefined ? DEFAULTS.limitGb : Number(text);
+  if (Number.isFinite(gigabytes) && gigabytes >= 1) return Math.floor(gigabytes * GIGABYTE);
+  problems.push(`R2_LIMIT_GB must be a number of gigabytes, 1 or more, got "${text}"`);
+  return DEFAULTS.limitGb * GIGABYTE;
+};
+
 /** Undefined when sharing is off, or when it is half set up (which is then a problem). */
 const parseShare = (env: Env, problems: Problems): ShareConfig | undefined => {
   const missing = SHARE_VARIABLES.filter((name) => read(env, name) === undefined);
@@ -66,13 +83,14 @@ const parseShare = (env: Env, problems: Problems): ShareConfig | undefined => {
   const accessKeyId = read(env, 'R2_ACCESS_KEY_ID');
   const secretAccessKey = read(env, 'R2_SECRET_ACCESS_KEY');
   const bucket = read(env, 'R2_BUCKET');
+  const limitBytes = parseLimit(env, problems);
 
   if (
     videoOrigin === undefined || accountId === undefined || accessKeyId === undefined ||
     secretAccessKey === undefined || bucket === undefined
   ) return undefined;
 
-  return { videoOrigin, r2: { accountId, accessKeyId, secretAccessKey, bucket } };
+  return { videoOrigin, r2: { accountId, accessKeyId, secretAccessKey, bucket }, limitBytes };
 };
 
 /**

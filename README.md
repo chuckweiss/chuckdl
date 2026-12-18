@@ -94,6 +94,8 @@ Without a domain: in the same **Settings** tab, enable the **Public Development 
 
 The unit is days, not minutes; R2 removes expired objects within about a day after they expire. Once a video is gone, every link to it that was posted stops playing. Run `/dl` on it again and it is downloaded and stored again under the same address, so the old links work again too (the bot remembers for up to an hour that it stored a video, so right after a deletion give it that long). Pick more days if that bothers you; storage is cheap.
 
+The bucket also has a size limit, kept by the bot. A rule by age does not stop a busy month from passing the 10 GB that R2 stores for free, and R2 does not refuse uploads there: it bills for the rest. So before every upload the bot adds up what the bucket holds. When the new files would take it past 9 GB, it first removes the oldest of what it stored, one whole video or GIF at a time, until they fit. Anything in the bucket that the bot did not put there (whatever is outside `video/` and `gif/`) counts towards the limit and is never removed. Set `R2_LIMIT_GB` in `.env` for another limit; the least is 1.
+
 ### 4. Create the R2 API token
 
 1. On the **R2 Object Storage** overview, under **Account Details**, choose **Manage** next to **API Tokens**, then create an **Account API token**.
@@ -200,6 +202,7 @@ Manual experiments in Discord:
 | `src/memo.ts`    | Single-flight cache that de-duplicates concurrent work                  |
 | `src/r2.ts`      | R2 storage over the S3 API                                              |
 | `src/share.ts`   | Publish a video with its poster and page, or its animation, once        |
+| `src/room.ts`    | Which stored videos go, oldest first, when a new one would not fit      |
 | `src/pages.ts`   | The HTML page a link points at                                          |
 | `src/bot.ts`     | The `/dl` command                                                       |
 | `src/types.ts`   | Shared domain types                                                     |

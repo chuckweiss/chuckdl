@@ -72,10 +72,22 @@ export type Upload =
   & Readonly<{ contentType: string }>
   & (Readonly<{ path: string }> | Readonly<{ text: string }>);
 
+/** An object in the store, as a listing reports it. */
+export type StoredObject = Readonly<{
+  key: string;
+  bytes: number;
+  /** When it was stored, in milliseconds since the epoch. */
+  storedAt: number;
+}>;
+
 /** Object storage whose objects are publicly readable. */
 export type Store = Readonly<{
   has: (key: string) => Promise<boolean>;
   put: (key: string, upload: Upload) => Promise<void>;
+  /** Everything in the store, whoever put it there. */
+  list: () => Promise<readonly StoredObject[]>;
+  /** Removes `key`. Removing what is not there is not an error. */
+  remove: (key: string) => Promise<void>;
   /** The public URL `key` is served from. */
   url: (key: string) => string;
 }>;
@@ -120,6 +132,8 @@ export type ShareConfig = Readonly<{
   /** Public origin of the R2 bucket, e.g. `https://v.example.com`. */
   videoOrigin: string;
   r2: R2Config;
+  /** What the bucket may hold. The oldest of what the bot stored is removed to stay within it. */
+  limitBytes: number;
 }>;
 
 export type Config = Readonly<{

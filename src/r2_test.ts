@@ -1,5 +1,5 @@
-import { assert, assertEquals, assertMatch, assertRejects } from '@std/assert';
-import { createR2Store } from './r2.ts';
+import { assert, assertEquals, assertMatch, assertRejects, assertThrows } from '@std/assert';
+import { createR2Store, parseListing } from './r2.ts';
 import type { ShareConfig } from './types.ts';
 
 const config: ShareConfig = {
@@ -10,6 +10,7 @@ const config: ShareConfig = {
     secretAccessKey: 'shhh',
     bucket: 'videos',
   },
+  limitBytes: 9_000_000_000,
 };
 
 /** A fetch that records what it is asked and answers `respond`. */
@@ -157,7 +158,7 @@ Deno.test('r2: a request that never answers ends at its deadline', async () => {
       signal.addEventListener('abort', () => reject(signal.reason));
     });
   };
-  const store = createR2Store(config, stalled, { head: 20, put: 40 });
+  const store = createR2Store(config, stalled, { quick: 20, put: 40 });
 
   const head = await assertRejects(
     () => store.has('k.mp4'),
@@ -172,6 +173,103 @@ Deno.test('r2: a request that never answers ends at its deadline', async () => {
       'R2 PUT k.mp4 timed out after 0.04 s',
     );
   });
+});
+
+const entry = (key: string, size: number, modified: string): string =>
+  `<Contents><Key>${key}</Key><LastModified>${modified}</LastModified>` +
+  `<ETag>&quot;0f&quot;</ETag><Size>${size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
+
+const listingXml = (entries: readonly string[], next?: string): string =>
+  '<?xml version="1.0" encoding="UTF-8"?>' +
+  '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>videos</Name>' +
+  entries.join('') +
+  `<IsTruncated>${next !== undefined}</IsTruncated>` +
+  (next === undefined ? '' : `<NextContinuationToken>${next}</NextContinuationToken>`) +
+  '<KeyCount>2</KeyCount></ListBucketResult>';
+
+Deno.test('parseListing reads keys, sizes and dates, and where the next page starts', () => {
+  const xml = listingXml([
+    entry('video/youtube-abc.mp4', 229_900_000, '2026-12-18T20:06:44.138Z'),
+    // Keys arrive escaped.
+    entry('notes/a &amp; b &lt;1&gt;.txt', 0, '2026-01-02T03:04:05.000Z'),
+  ], '1-token/+=');
+
+  assertEquals(parseListing(xml), {
+    objects: [
+      {
+        key: 'video/youtube-abc.mp4',
+        bytes: 229_900_000,
+        storedAt: Date.UTC(2026, 11, 18, 20, 6, 44, 138),
+      },
+      { key: 'notes/a & b <1>.txt', bytes: 0, storedAt: Date.UTC(2026, 0, 2, 3, 4, 5) },
+    ],
+    next: '1-token/+=',
+  });
+  assertEquals(parseListing(listingXml([])), { objects: [] });
+});
+
+Deno.test('parseListing refuses an entry that does not say what it is', () => {
+  const broken = [
+    '<Contents><LastModified>2026-01-02T03:04:05.000Z</LastModified><Size>1</Size></Contents>',
+    '<Contents><Key>a</Key><LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>',
+    '<Contents><Key>a</Key><LastModified>soon</LastModified><Size>1</Size></Contents>',
+    '<Contents><Key>a</Key><Size>1</Size></Contents>',
+  ];
+  for (const xml of broken) {
+    assertThrows(() => parseListing(xml), Error, 'without a key, a size or a date', xml);
+  }
+});
+
+Deno.test('r2: list follows the pages to the end with signed requests', async () => {
+  const pages = [
+    listingXml([entry('video/a', 1, '2026-01-01T00:00:00.000Z')], 'page 2/+'),
+    listingXml([entry('gif/b.avif', 2, '2026-01-02T00:00:00.000Z')]),
+  ];
+  const { fetch, requests } = recordingFetch(() => new Response(pages.shift(), { status: 200 }));
+
+  assertEquals(await createR2Store(config, fetch).list(), [
+    { key: 'video/a', bytes: 1, storedAt: Date.UTC(2026, 0, 1) },
+    { key: 'gif/b.avif', bytes: 2, storedAt: Date.UTC(2026, 0, 2) },
+  ]);
+  assertEquals(requests.map(({ method, url }) => `${method} ${url}`), [
+    'GET https://acct.r2.cloudflarestorage.com/videos?list-type=2',
+    'GET https://acct.r2.cloudflarestorage.com/videos?list-type=2&continuation-token=page%202%2F%2B',
+  ]);
+  requests.forEach(assertSigned);
+});
+
+Deno.test('r2: a listing that is refused says so', async () => {
+  const { fetch } = recordingFetch(() =>
+    new Response('<Error>AccessDenied</Error>', {
+      status: 403,
+    })
+  );
+  await assertRejects(
+    () => createR2Store(config, fetch).list(),
+    Error,
+    'R2 GET listing failed with 403: <Error>AccessDenied</Error>',
+  );
+});
+
+Deno.test('r2: remove sends a signed DELETE, and a refusal says so', async () => {
+  const { fetch, requests } = recordingFetch(() => new Response(null, { status: 204 }));
+  await createR2Store(config, fetch).remove('video/youtube-abc.mp4');
+
+  const [request] = requests;
+  assert(request);
+  assertEquals(request.method, 'DELETE');
+  assertEquals(
+    request.url,
+    'https://acct.r2.cloudflarestorage.com/videos/video/youtube-abc.mp4',
+  );
+  assertSigned(request);
+
+  const refused = recordingFetch(() => new Response('AccessDenied', { status: 403 }));
+  await assertRejects(
+    () => createR2Store(config, refused.fetch).remove('k.mp4'),
+    Error,
+    'R2 DELETE k.mp4 failed with 403: AccessDenied',
+  );
 });
 
 Deno.test('r2: a failure that is not the deadline is passed on as it is', async () => {

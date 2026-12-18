@@ -19,6 +19,8 @@ const R2_CONFIG = {
     secretAccessKey: 'secret-zz9plural-4',
     bucket: 'videos',
   },
+  // A gigabyte under R2's free 10 GB, unless R2_LIMIT_GB says otherwise.
+  limitBytes: 9_000_000_000,
 };
 
 /** The message `loadConfig` throws for `env`. */
@@ -69,6 +71,25 @@ Deno.test('every variable is read', () => {
 
 Deno.test('the five R2 settings are all that link sharing needs', () => {
   assertEquals(loadConfig({ DISCORD_TOKEN: TOKEN, ...R2 }).share, R2_CONFIG);
+});
+
+Deno.test('R2_LIMIT_GB sets how much the bucket may hold, in decimal gigabytes', () => {
+  const limit = (text: string): number | undefined =>
+    loadConfig({ DISCORD_TOKEN: TOKEN, ...R2, R2_LIMIT_GB: text }).share?.limitBytes;
+  assertEquals(limit('50'), 50_000_000_000);
+  assertEquals(limit(' 1 '), 1_000_000_000);
+  assertEquals(limit('2.5'), 2_500_000_000);
+  assertEquals(limit(''), 9_000_000_000);
+
+  // Under a gigabyte, the largest video could not be stored at all.
+  for (const text of ['0', '0.5', '-3', 'lots', 'Infinity']) {
+    assertStringIncludes(
+      problemsWith({ DISCORD_TOKEN: TOKEN, ...R2, R2_LIMIT_GB: text }),
+      `R2_LIMIT_GB must be a number of gigabytes, 1 or more, got "${text}"`,
+    );
+  }
+  // Without link sharing there is no bucket for it to be about.
+  assertEquals(loadConfig({ DISCORD_TOKEN: TOKEN, R2_LIMIT_GB: '50' }).share, undefined);
 });
 
 Deno.test('settings of the link server that no longer exists are ignored', () => {

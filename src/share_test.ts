@@ -1,7 +1,8 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
+import { delay } from '@std/async';
 import { HARD_LIMIT_BYTES } from './budget.ts';
-import { createShare, gifKey, videoKeys } from './share.ts';
-import type { Logger, Media, Store, Upload, VideoFile, VideoInfo } from './types.ts';
+import { createShare, gifKey, isOwn, videoKeys } from './share.ts';
+import type { Logger, Media, Store, StoredObject, Upload, VideoFile, VideoInfo } from './types.ts';
 
 const info: VideoInfo = {
   url: 'https://www.youtube.com/watch?v=abc',
@@ -29,28 +30,55 @@ const PUBLISHED = { title: 'A video', url: PAGE_URL };
 const GIF = 'gif/youtube-abc.avif';
 const GIF_PUBLISHED = { title: 'A video', url: `https://v.example.com/${GIF}` };
 
-const fakeStore = (existing: readonly string[] = []) => {
-  const keys = new Set(existing);
+/**
+ * A store that remembers what it holds. A bare key is an object of no weight; `weigh` says
+ * what an upload adds, which a real store knows from the file.
+ */
+const fakeStore = (
+  existing: ReadonlyArray<string | StoredObject> = [],
+  weigh: (upload: Upload) => number = () => 0,
+) => {
+  const held = new Map<string, StoredObject>(
+    existing
+      .map((item) => typeof item === 'string' ? { key: item, bytes: 0, storedAt: 0 } : item)
+      .map((object) => [object.key, object]),
+  );
   const calls: string[] = [];
   const uploads = new Map<string, Upload>();
   const store: Store = {
     has: (key) => {
       calls.push(`has ${key}`);
-      return Promise.resolve(keys.has(key));
+      return Promise.resolve(held.has(key));
     },
     put: (key, upload) => {
       calls.push(`put ${key} as ${upload.contentType}`);
-      keys.add(key);
+      held.set(key, { key, bytes: weigh(upload), storedAt: Date.now() });
       uploads.set(key, upload);
+      return Promise.resolve();
+    },
+    list: () => {
+      calls.push('list');
+      return Promise.resolve([...held.values()]);
+    },
+    remove: (key) => {
+      calls.push(`remove ${key}`);
+      held.delete(key);
       return Promise.resolve();
     },
     url: (key) => `https://v.example.com/${key}`,
   };
-  return { store, calls, uploads };
+  return { store, calls, uploads, keys: () => [...held.keys()] };
 };
 
-const shareOf = (media: Media, store: Store, log: Logger = recordingLog().log) =>
-  createShare({ media, store, log });
+/** Far more than any test stores, unless the test is about running out. */
+const ROOMY = 9_000_000_000;
+
+const shareOf = (
+  media: Media,
+  store: Store,
+  log: Logger = recordingLog().log,
+  limitBytes = ROOMY,
+) => createShare({ media, store, limitBytes, log });
 
 type VideoTask = (info: VideoInfo, dir: string) => Promise<VideoFile>;
 
@@ -126,7 +154,7 @@ Deno.test('share: gif stores the animation as image/avif and links to the file i
 
   assertEquals(await shareOf(watched, store, log).gif(info.url), GIF_PUBLISHED);
   assertEquals(mediaCalls, [`probe ${info.url}`, `gif ${info.url}`]);
-  assertEquals(calls, [`has ${GIF}`, `put ${GIF} as image/avif`]);
+  assertEquals(calls, [`has ${GIF}`, 'list', `put ${GIF} as image/avif`]);
   assertEquals(uploads.get(GIF), { path: `${seenDir}/v.avif`, contentType: 'image/avif' });
   assert(seenDir);
   assertEquals(await Deno.stat(seenDir).catch(() => 'removed'), 'removed');
@@ -211,6 +239,7 @@ Deno.test('share: video downloads into a temp dir and stores the video, the post
   assertEquals(await shareOf(media, store, log).video(info.url), PUBLISHED);
   assertEquals(calls, [
     `has ${PAGE}`,
+    'list',
     `put ${VIDEO} as video/mp4`,
     `put ${POSTER} as image/jpeg`,
     `put ${PAGE} as text/html; charset=utf-8`,
@@ -248,7 +277,7 @@ Deno.test('share: nothing over the hard limit is stored', async () => {
     const share = shareOf(fakeMedia(videoOf(bytes)).media, store);
     if (accepted) {
       assertEquals(await share.video(info.url), PUBLISHED);
-      assertEquals(calls.length, 4);
+      assertEquals(calls.length, 5);
     } else {
       await assertRejects(
         () => share.video(info.url),
@@ -306,18 +335,115 @@ Deno.test('share: a store failure is reported as that and nothing more, with the
   const broken = new Error('R2 PUT k failed with 403: <Error>acct bucket</Error>');
   const stores: ReadonlyArray<readonly [string, Partial<Store>]> = [
     ['has', { has: () => Promise.reject(broken) }],
+    ['list', { list: () => Promise.reject(broken) }],
+    ['remove', { remove: () => Promise.reject(broken) }],
     ['put', { put: () => Promise.reject(broken) }],
     // The video and the poster went up; the page did not.
     ['put of the page', {
       put: (key) => key === PAGE ? Promise.reject(broken) : Promise.resolve(),
     }],
   ];
+  // An old video fills the store, so every publish has to remove it first.
+  const full: StoredObject = { key: 'video/old-1.mp4', bytes: 1_000_000, storedAt: 1 };
   for (const [name, failing] of stores) {
     await t.step(name, async () => {
-      const share = shareOf(fakeMedia().media, { ...fakeStore().store, ...failing });
+      const store = { ...fakeStore([full]).store, ...failing };
+      const share = shareOf(fakeMedia().media, store, recordingLog().log, 1_000_000);
       const error = await assertRejects(() => share.video(info.url), Error);
       assertEquals(error.message, 'Storage is unavailable');
       assertEquals(error.cause, broken);
     });
   }
+});
+
+Deno.test('isOwn: only what is under the folders the bot publishes to', () => {
+  const cases: ReadonlyArray<readonly [string, boolean]> = [
+    ['video/youtube-abc', true],
+    ['video/youtube-abc.mp4', true],
+    ['gif/youtube-abc.avif', true],
+    ['videos/holiday.mp4', false],
+    ['backup/video/youtube-abc.mp4', false],
+    ['gif', false],
+    ['notes.txt', false],
+  ];
+  for (const [key, expected] of cases) assertEquals(isOwn(key), expected, key);
+});
+
+Deno.test('share: the oldest publish makes way when a new one would not fit', async () => {
+  const { store, calls, keys } = fakeStore([
+    { key: 'backup.zip', bytes: 400_000, storedAt: 0 },
+    { key: 'video/old-1', bytes: 1_000, storedAt: 1 },
+    { key: 'video/old-1.mp4', bytes: 300_000, storedAt: 1 },
+    { key: 'video/old-1.jpg', bytes: 9_000, storedAt: 1 },
+    { key: 'gif/newer-2.avif', bytes: 200_000, storedAt: 2 },
+  ]);
+  const { log, of } = recordingLog();
+  const share = shareOf(fakeMedia(videoOf(150_000)).media, store, log, 1_000_000);
+
+  // 910 kB held and about 151 kB to come: the old video goes, the newer GIF and the file
+  // that is not the bot's stay.
+  assertEquals(await share.video(info.url), PUBLISHED);
+  assertEquals(calls, [
+    `has ${PAGE}`,
+    'list',
+    'remove video/old-1',
+    'remove video/old-1.mp4',
+    'remove video/old-1.jpg',
+    `put ${VIDEO} as video/mp4`,
+    `put ${POSTER} as image/jpeg`,
+    `put ${PAGE} as text/html; charset=utf-8`,
+  ]);
+  assertEquals(keys(), ['backup.zip', 'gif/newer-2.avif', VIDEO, POSTER, PAGE]);
+  assertEquals(of('info').map(([, message]) => message), [
+    'made room for 0.2 MB by removing video/old-1, video/old-1.mp4, video/old-1.jpg',
+    `published ${PAGE} (0.1 MB) from ${info.url}`,
+  ]);
+});
+
+Deno.test('share: nothing is stored when there is no room to make', async () => {
+  const { store, calls } = fakeStore([{ key: 'backup.zip', bytes: 990_000, storedAt: 0 }]);
+  const share = shareOf(fakeMedia(videoOf(150_000)).media, store, recordingLog().log, 1_000_000);
+
+  const error = await assertRejects(() => share.video(info.url), Error, 'Storage is unavailable');
+  assert(error.cause instanceof Error);
+  assertStringIncludes(error.cause.message, 'No room for 0.2 MB within 1.0 MB');
+  assertEquals(calls, [`has ${PAGE}`, 'list']);
+});
+
+Deno.test('share: uploads take turns, so each measures the store after the one before it', async () => {
+  const { media } = fakeMedia(videoOf(300_000));
+  // Two different videos: the site's id is the last letter of the address.
+  const sites: Media = {
+    ...media,
+    probe: (url) => Promise.resolve({ ...info, url, id: url.slice(-1) }),
+  };
+  const { store, calls, keys } = fakeStore(
+    [{ key: 'video/old-1.mp4', bytes: 500_000, storedAt: 1 }],
+    (upload) => upload.contentType === 'video/mp4' ? 300_000 : 0,
+  );
+  // Nothing is stored until the gate opens, which holds the first upload in the middle of
+  // its turn for as long as the second needs to catch up.
+  const gate = Promise.withResolvers<void>();
+  const held: Store = {
+    ...store,
+    put: async (key, upload) => {
+      await gate.promise;
+      await store.put(key, upload);
+    },
+  };
+  const share = shareOf(sites, held, recordingLog().log, 1_000_000);
+
+  // Either fits beside the old video and both together do not. Measured at the same moment,
+  // each would find room and the store would end up over its limit.
+  const both = Promise.all([
+    share.video('https://x.example/a'),
+    share.video('https://x.example/b'),
+  ]);
+  await delay(50);
+  assertEquals(calls.filter((call) => call === 'list').length, 1);
+  gate.resolve();
+  await both;
+  assertEquals(calls.filter((call) => call.startsWith('remove')), ['remove video/old-1.mp4']);
+  assertEquals(keys().includes('video/old-1.mp4'), false);
+  assertEquals(keys().filter((key) => key.endsWith('.mp4')).length, 2);
 });

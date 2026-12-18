@@ -2,16 +2,27 @@
 
 import { HARD_LIMIT_BYTES } from './budget.ts';
 import { HOUR, megabytes, SECOND } from './format.ts';
+import { createLimiter } from './limit.ts';
 import { createMemo } from './memo.ts';
 import { previewPage } from './pages.ts';
 import { withTempDir } from './process.ts';
-import type { Logger, Media, Share, Store, VideoInfo } from './types.ts';
+import { evictions } from './room.ts';
+import type { Logger, Media, MediaFile, Share, Store, Upload, VideoInfo } from './types.ts';
 
 export type ShareDeps = Readonly<{
   media: Media;
   store: Store;
+  /** What the store may hold. The oldest of what was published goes to stay within it. */
+  limitBytes: number;
   log: Logger;
 }>;
+
+/** The folders everything is published under. */
+const VIDEOS = 'video/';
+const GIFS = 'gif/';
+
+/** Pure. Whether the bot stored `key`, and so may remove it: a bucket can hold other things. */
+export const isOwn = (key: string): boolean => key.startsWith(VIDEOS) || key.startsWith(GIFS);
 
 /** The objects one video is stored as. */
 export type VideoKeys = Readonly<{
@@ -38,7 +49,7 @@ const nameOf = (info: Source): string => `${safe(info.extractor.toLowerCase())}-
  * same with `.mp4` and `.jpg`, e.g. `video/youtube-dQw4w9WgXcQ.mp4`.
  */
 export const videoKeys = (info: Source): VideoKeys => {
-  const page = `video/${nameOf(info)}`;
+  const page = `${VIDEOS}${nameOf(info)}`;
   return { page, video: `${page}.mp4`, poster: `${page}.jpg` };
 };
 
@@ -46,7 +57,22 @@ export const videoKeys = (info: Source): VideoKeys => {
  * Pure. The key a video's animation is stored under, e.g. `gif/youtube-dQw4w9WgXcQ.avif`. The
  * extension stays, because the link is the file itself and Discord shows it as a picture.
  */
-export const gifKey = (info: Source): string => `gif/${nameOf(info)}.avif`;
+export const gifKey = (info: Source): string => `${GIFS}${nameOf(info)}.avif`;
+
+/** One object to store, and what it weighs. */
+type Item = Readonly<{ key: string; upload: Upload; bytes: number }>;
+
+const fileItem = (key: string, file: MediaFile, contentType: string): Item => ({
+  key,
+  upload: { path: file.path, contentType },
+  bytes: file.bytes,
+});
+
+const textItem = (key: string, text: string, contentType: string): Item => ({
+  key,
+  upload: { text, contentType },
+  bytes: new TextEncoder().encode(text).byteLength,
+});
 
 /**
  * What goes wrong with the store is the owner's to read in the log. The original names the
@@ -58,7 +84,7 @@ const stored = <T>(work: Promise<T>): Promise<T> =>
   });
 
 export const createShare = (deps: ShareDeps): Share => {
-  const { media, store, log } = deps;
+  const { media, store, limitBytes, log } = deps;
 
   // A failure is remembered briefly, so a repeated command cannot restart a failing download
   // every few seconds.
@@ -66,11 +92,30 @@ export const createShare = (deps: ShareDeps): Share => {
 
   /**
    * The page is written last, so without it an upload stopped halfway. The video is asked
-   * for as well, because a lifecycle rule removes the objects one at a time, and a page
-   * whose video is gone plays nothing.
+   * for as well, because a lifecycle rule removes the objects one at a time, as does making
+   * room when it is interrupted, and a page whose video is gone plays nothing.
    */
   const isStored = async (keys: VideoKeys): Promise<boolean> =>
     await store.has(keys.page) && await store.has(keys.video);
+
+  // One at a time. Room is made for what is about to be stored, and two uploads measuring
+  // the store at once would each count the same space as free.
+  const inTurn = createLimiter(1);
+
+  const makeRoom = async (bytes: number): Promise<void> => {
+    const going = evictions(await store.list(), bytes, limitBytes, isOwn);
+    for (const key of going) await store.remove(key);
+    if (going.length > 0) {
+      log.info(`made room for ${megabytes(bytes)} by removing ${going.join(', ')}`);
+    }
+  };
+
+  /** Stores what one publish is made of, in order, once there is room for all of it. */
+  const keep = (items: readonly Item[]): Promise<void> =>
+    inTurn(async () => {
+      await stored(makeRoom(items.reduce((total, item) => total + item.bytes, 0)));
+      for (const { key, upload } of items) await stored(store.put(key, upload));
+    });
 
   const uploadVideo = async (info: VideoInfo, keys: VideoKeys): Promise<string> => {
     const url = store.url(keys.page);
@@ -94,11 +139,13 @@ export const createShare = (deps: ShareDeps): Share => {
         height: video.height,
       });
 
-      await stored(store.put(keys.video, { path: video.path, contentType: 'video/mp4' }));
-      await stored(store.put(keys.poster, { path: poster.path, contentType: 'image/jpeg' }));
-      // Last, because it is the one that is looked for first: an upload that stopped
-      // halfway leaves no page, and is done again from the start.
-      await stored(store.put(keys.page, { text: page, contentType: 'text/html; charset=utf-8' }));
+      await keep([
+        fileItem(keys.video, video, 'video/mp4'),
+        fileItem(keys.poster, poster, 'image/jpeg'),
+        // Last, because it is the one that is looked for first: an upload that stopped
+        // halfway leaves no page, and is done again from the start.
+        textItem(keys.page, page, 'text/html; charset=utf-8'),
+      ]);
       return video.bytes;
     });
     log.info(`published ${keys.page} (${megabytes(bytes)}) from ${info.url}`);
@@ -111,7 +158,7 @@ export const createShare = (deps: ShareDeps): Share => {
 
     const bytes = await withTempDir(async (dir) => {
       const gif = await media.gif(info, dir);
-      await stored(store.put(key, { path: gif.path, contentType: 'image/avif' }));
+      await keep([fileItem(key, gif, 'image/avif')]);
       return gif.bytes;
     });
     log.info(`published ${key} (${megabytes(bytes)}) from ${info.url}`);

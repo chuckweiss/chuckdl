@@ -58,7 +58,12 @@ try {
   await sweepStaleTempDirs(log);
 
   const media = createMedia(config.media, log);
-  const share = config.share && createShare({ media, store: createR2Store(config.share), log });
+  const share = config.share && createShare({
+    media,
+    store: createR2Store(config.share),
+    limitBytes: config.share.limitBytes,
+    log,
+  });
   if (!share) log.info('R2 is not configured: videos are uploaded to Discord instead of linked');
 
   keepYtDlpFresh(log);
