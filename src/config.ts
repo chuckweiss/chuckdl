@@ -124,7 +124,12 @@ export const loadConfig = (env: Env): Config => {
   return {
     discordToken,
     media: cookiesFromBrowser === undefined ? media : { ...media, cookiesFromBrowser },
-    logFile: read(env, 'LOG_FILE') ?? DEFAULTS.logFile,
     ...(share === undefined ? {} : { share }),
   };
 };
+
+/**
+ * Where log lines are appended. Separate from `loadConfig` because the logger has to exist
+ * before the rest of the configuration is read: it is where a bad configuration is reported.
+ */
+export const logFilePath = (env: Env): string => read(env, 'LOG_FILE') ?? DEFAULTS.logFile;

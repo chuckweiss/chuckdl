@@ -44,7 +44,7 @@ const streamFields = async (path: string, type: 'v' | 'a'): Promise<Record<strin
       ...['-v', 'error', '-select_streams', `${type}:0`],
       ...['-show_entries', 'stream=codec_name,codec_tag_string,profile,pix_fmt,channels'],
       ...['-of', 'json', path],
-    ]),
+    ], { timeoutMs: 60_000 }),
   );
   return json.streams?.[0] ?? {};
 };

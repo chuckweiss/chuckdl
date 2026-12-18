@@ -6,6 +6,8 @@
  */
 
 import { timingSafeEqual } from '@std/crypto/timing-safe-equal';
+import { userMessage } from './format.ts';
+import { parseHttpUrl } from './narrow.ts';
 import { embedPage, errorPage, processingPage } from './pages.ts';
 import type { Logger, Share, VideoInfo } from './types.ts';
 
@@ -70,10 +72,9 @@ export const parseSource = (url: URL, key: string): string | undefined => {
   const absolute = withScheme(raw);
   if (!absolute) return undefined;
 
-  const source = URL.parse(withQuery(absolute, url.search));
-  if (!source || !/^https?:$/.test(source.protocol) || !source.hostname.includes('.')) {
-    return undefined;
-  }
+  const href = parseHttpUrl(withQuery(absolute, url.search));
+  if (href === undefined) return undefined;
+  const source = new URL(href);
   source.search = withoutCacheBuster(source.search);
   return source.href;
 };
@@ -81,7 +82,7 @@ export const parseSource = (url: URL, key: string): string | undefined => {
 export const isCrawler = (userAgent: string | null): boolean =>
   userAgent?.includes('Discordbot') ?? false;
 
-export type HandlerDeps = Readonly<{
+export type PageHandlerDeps = Readonly<{
   share: Share;
   /** Secret first path segment. */
   key: string;
@@ -103,7 +104,7 @@ type Settled<T> = Readonly<
 >;
 
 /** What to answer, before it becomes a `Response`. */
-type Reply = Readonly<{
+type Answer = Readonly<{
   status: number;
   /** For the log line. */
   outcome: string;
@@ -127,38 +128,39 @@ const settleWithin = <T>(promise: Promise<T>, ms: number): Promise<Settled<T>> =
   return Promise.race([settled, timeout]).finally(() => clearTimeout(timer));
 };
 
-/** The line of an error worth showing: yt-dlp and ffmpeg put the reason last. */
+/** The one line of an error a page has room for: yt-dlp and ffmpeg put the reason last. */
 const reason = (error: unknown): string => {
-  const message = error instanceof Error ? error.message : String(error);
-  const lines = message.split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
-  return (lines.at(-1) ?? 'Unknown error').slice(0, 300);
+  const lines = userMessage(error).split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+  return (lines.at(-1) ?? '').slice(0, 300);
 };
 
-const processing = (info: Pick<VideoInfo, 'title'>, outcome: string): Reply => ({
+const processing = (info: Pick<VideoInfo, 'title'>, outcome: string): Answer => ({
   status: 503,
   outcome,
   html: processingPage(info, REFRESH_SECONDS),
   headers: { 'Retry-After': String(REFRESH_SECONDS) },
 });
 
-const failed = (error: unknown, outcome: string): Reply => ({
+const failed = (error: unknown, outcome: string): Answer => ({
   status: 502,
   outcome: `${outcome}: ${reason(error)}`,
   html: errorPage(`Could not get this video. ${reason(error)}`),
 });
 
-const toResponse = (reply: Reply, method: string): Response => {
-  const headers = new Headers({ 'Cache-Control': 'no-store', ...reply.headers });
-  const body = reply.html ?? reply.text;
-  if (reply.html !== undefined) headers.set('Content-Type', 'text/html; charset=utf-8');
-  else if (reply.text !== undefined) headers.set('Content-Type', 'text/plain; charset=utf-8');
-  return new Response(method === 'HEAD' ? null : body, { status: reply.status, headers });
+const toResponse = (answer: Answer, method: string): Response => {
+  const headers = new Headers({ 'Cache-Control': 'no-store', ...answer.headers });
+  const body = answer.html ?? answer.text;
+  if (answer.html !== undefined) headers.set('Content-Type', 'text/html; charset=utf-8');
+  else if (answer.text !== undefined) headers.set('Content-Type', 'text/plain; charset=utf-8');
+  return new Response(method === 'HEAD' ? null : body, { status: answer.status, headers });
 };
 
-export const createHandler = (deps: HandlerDeps): (request: Request) => Promise<Response> => {
+export const createPageHandler = (
+  deps: PageHandlerDeps,
+): (request: Request) => Promise<Response> => {
   const { share, key, log, crawlerWaitMs = 5000, browserWaitMs = 1500 } = deps;
 
-  const answer = async (who: Who, source: string, deadline: number): Promise<Reply> => {
+  const answer = async (who: Who, source: string, deadline: number): Promise<Answer> => {
     const remaining = () => deadline - performance.now();
 
     const probed = await settleWithin(share.probe(source), remaining());
@@ -186,7 +188,7 @@ export const createHandler = (deps: HandlerDeps): (request: Request) => Promise<
     }
   };
 
-  const route = async (request: Request, who: Who, arrived: number): Promise<Reply> => {
+  const route = async (request: Request, who: Who, arrived: number): Promise<Answer> => {
     if (!ALLOWED_METHODS.includes(request.method)) {
       return {
         status: 405,
@@ -199,8 +201,8 @@ export const createHandler = (deps: HandlerDeps): (request: Request) => Promise<
     // The same bare 404 whether or not the key was right.
     if (!source) return { status: 404, outcome: 'not found', text: 'Not found' };
     const waitMs = who === 'crawler' ? crawlerWaitMs : browserWaitMs;
-    const reply = await answer(who, source, arrived + waitMs);
-    return { ...reply, outcome: `${source} ${reply.outcome}` };
+    const answered = await answer(who, source, arrived + waitMs);
+    return { ...answered, outcome: `${source} ${answered.outcome}` };
   };
 
   return async (request) => {
@@ -208,12 +210,12 @@ export const createHandler = (deps: HandlerDeps): (request: Request) => Promise<
     const who: Who = isCrawler(request.headers.get('user-agent')) ? 'crawler' : 'browser';
     const elapsed = () => `${Math.round(performance.now() - arrived)}ms`;
     try {
-      const reply = await route(request, who, arrived);
+      const answered = await route(request, who, arrived);
       // Never the request URL: its first segment is the key.
-      const line = `${who} ${reply.status} ${reply.outcome} ${elapsed()}`;
-      if (reply.status === 502) log.warn(line);
+      const line = `${who} ${answered.status} ${answered.outcome} ${elapsed()}`;
+      if (answered.status === 502) log.warn(line);
       else log.info(line);
-      return toResponse(reply, request.method);
+      return toResponse(answered, request.method);
     } catch (error) {
       log.error(`${who} 500 ${elapsed()}`, error);
       return toResponse({ status: 500, outcome: 'error', text: 'Internal error' }, request.method);

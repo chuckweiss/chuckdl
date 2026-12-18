@@ -6,7 +6,7 @@
  * `createX` factory in its own module and handed to whoever needs it.
  */
 
-/** Video codecs every Discord client plays inline. */
+/** Video codecs a produced video can be in. Which Discord clients play h265 inline is still being tested. */
 export type Codec = 'h264' | 'h265';
 
 /**
@@ -14,6 +14,12 @@ export type Codec = 'h264' | 'h265';
  * There is one tier so far. A per-request choice would add members here.
  */
 export type Quality = 'low';
+
+/** What every produced video is encoded to. Two encodings of one source are different files. */
+export type Encoding = Readonly<{
+  codec: Codec;
+  quality: Quality;
+}>;
 
 /** What `yt-dlp -j` says about a video, narrowed to the fields we use. */
 export type VideoInfo = Readonly<{
@@ -28,7 +34,6 @@ export type VideoInfo = Readonly<{
   /** Dimensions of the format yt-dlp would download. */
   width?: number;
   height?: number;
-  durationSeconds?: number;
 }>;
 
 /** A finished file on local disk. */
@@ -38,13 +43,12 @@ export type MediaFile = Readonly<{
 }>;
 
 /** Tunables for the download and encode pipeline. */
-export type MediaOptions = Readonly<{
-  /** The codec every produced video ends up in. */
-  codec: Codec;
-  quality: Quality;
-  /** Value for `yt-dlp --cookies-from-browser`, e.g. `firefox`. */
-  cookiesFromBrowser?: string;
-}>;
+export type MediaOptions =
+  & Encoding
+  & Readonly<{
+    /** Value for `yt-dlp --cookies-from-browser`, e.g. `firefox`. */
+    cookiesFromBrowser?: string;
+  }>;
 
 /** The download and encode pipeline: yt-dlp and ffmpeg behind three functions. */
 export type Media = Readonly<{
@@ -57,21 +61,21 @@ export type Media = Readonly<{
 }>;
 
 /** Object storage whose objects are publicly readable. */
-export type Storage = Readonly<{
+export type Store = Readonly<{
   has: (key: string) => Promise<boolean>;
   put: (key: string, file: MediaFile) => Promise<void>;
   /** The public URL `key` is served from. */
   url: (key: string) => string;
 }>;
 
-/** Publishing videos to storage, with caching and de-duplication. */
+/** Publishing videos to the store, with caching and de-duplication. */
 export type Share = Readonly<{
   /** `Media.probe`, remembered for a while. */
   probe: (url: string) => Promise<VideoInfo>;
   /** The public URL the video is, or will be, served from. */
   videoUrl: (info: VideoInfo) => string;
   /**
-   * Makes sure the video is in storage and resolves to its public URL.
+   * Makes sure the video is in the store and resolves to its public URL.
    * Concurrent calls for the same video share one download.
    */
   publish: (info: VideoInfo) => Promise<string>;
@@ -111,7 +115,5 @@ export type ShareConfig = Readonly<{
 export type Config = Readonly<{
   discordToken: string;
   media: MediaOptions;
-  /** Where log lines are appended, next to the console. */
-  logFile: string;
   share?: ShareConfig;
 }>;

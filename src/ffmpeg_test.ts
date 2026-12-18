@@ -23,6 +23,7 @@ const source = (
   durationSeconds: 60,
   bytes: 12_000_000,
   video: {
+    index: 0,
     codec: 'h264',
     width: 1280,
     height: 720,
@@ -80,6 +81,7 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
         durationSeconds: 634.624,
         bytes: 191105324,
         video: {
+          index: 0,
           codec: 'h264',
           width: 1280,
           height: 720,
@@ -108,6 +110,7 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
         durationSeconds: 3,
         bytes: 3000000,
         video: {
+          index: 0,
           codec: 'hevc',
           width: 1080,
           height: 1920,
@@ -120,8 +123,9 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
       'a matroska file states no stream bitrates: the video falls back to the whole file',
       {
         streams: [
-          { codec_type: 'audio', codec_name: 'opus' },
+          { index: 0, codec_type: 'audio', codec_name: 'opus' },
           {
+            index: 1,
             codec_type: 'video',
             codec_name: 'vp9',
             width: 1920,
@@ -136,6 +140,7 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
         durationSeconds: 40,
         bytes: 20770903,
         video: {
+          index: 1,
           codec: 'vp9',
           width: 1920,
           height: 1080,
@@ -166,7 +171,12 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
         ],
         format: { duration: '10', size: '1000' },
       },
-      { durationSeconds: 10, bytes: 1000, video: { codec: 'h264', width: 640, height: 360 } },
+      // ffprobe was not asked for the index here: the stream's place in the list is the same thing.
+      {
+        durationSeconds: 10,
+        bytes: 1000,
+        video: { index: 1, codec: 'h264', width: 640, height: 360 },
+      },
     ],
     [
       'an animated AVIF: the one-frame stream in front is skipped',
@@ -195,6 +205,7 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
         durationSeconds: 35.833333,
         bytes: 4191215,
         video: {
+          index: 1,
           codec: 'av1',
           width: 270,
           height: 480,
@@ -219,7 +230,7 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
       {
         durationSeconds: 0,
         bytes: 0,
-        video: { codec: 'av1', width: 64, height: 64, frames: 1 },
+        video: { index: 0, codec: 'av1', width: 64, height: 64, frames: 1 },
       },
     ],
     ['audio only', {
@@ -348,6 +359,12 @@ Deno.test('planEncode copies only what already meets the tier', () => {
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
     ],
+    [
+      'a still picture with music: the ceiling stops following the source down',
+      source({ bitrate: 20_000 }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 250_000 },
+    ],
   ];
 
   for (const [name, probe, codec, expected] of cases) {
@@ -372,6 +389,40 @@ Deno.test('planEncode copies AAC the tier can live with and encodes everything e
   }
 });
 
+Deno.test('planEncode and encodeArgs agree on which stream is the video', () => {
+  // A one-frame stream in front of the real video, as an animated AVIF has.
+  const probe = parseMediaProbe({
+    streams: [
+      {
+        index: 0,
+        codec_type: 'video',
+        codec_name: 'mjpeg',
+        width: 600,
+        height: 600,
+        nb_frames: '1',
+      },
+      { index: 1, codec_type: 'audio', codec_name: 'aac' },
+      {
+        index: 2,
+        codec_type: 'video',
+        codec_name: 'h264',
+        width: 1920,
+        height: 1080,
+        pix_fmt: 'yuv420p',
+        nb_frames: '300',
+      },
+    ],
+    format: { duration: '10', size: '1000', bit_rate: '800' },
+  });
+  const made = plan(probe, 'h265');
+
+  assertEquals(made.videoStream, 2);
+  // Planned for the 1080p stream, so that is the one that must be scaled and encoded.
+  assertEquals(made.video.kind === 'encode' && made.video.scale, { width: 1280, height: 720 });
+  const args = encodeArgs('in.mp4', 'out.mp4', made);
+  assertEquals(args.slice(args.indexOf('-map'), args.indexOf('-map') + 2), ['-map', '0:2']);
+});
+
 Deno.test('planEncode refuses a download without video', () => {
   const audioOnly: MediaProbe = { durationSeconds: 5, bytes: 1000, audio: { codec: 'aac' } };
 
@@ -387,11 +438,15 @@ Deno.test('encodeArgs: copying both streams is a quiet remux to a faststart mp4'
 
   for (const [codec, video] of cases) {
     assertEquals(
-      encodeArgs('in.mp4', 'out.mp4', { video: { kind: 'copy', codec }, audio: { kind: 'copy' } }),
+      encodeArgs('in.mp4', 'out.mp4', {
+        videoStream: 0,
+        video: { kind: 'copy', codec },
+        audio: { kind: 'copy' },
+      }),
       [
         ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
         ...['-i', 'in.mp4'],
-        ...['-map', '0:V:0'],
+        ...['-map', '0:0'],
         ...video,
         ...['-map', '0:a:0', '-c:a', 'copy'],
         ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
@@ -404,6 +459,7 @@ Deno.test('encodeArgs: copying both streams is a quiet remux to a faststart mp4'
 
 Deno.test('encodeArgs: encoding h265 scales, constrains quality and tags hvc1', () => {
   const args = encodeArgs('in.webm', 'out.mp4', {
+    videoStream: 1,
     video: {
       kind: 'encode',
       codec: 'h265',
@@ -417,7 +473,7 @@ Deno.test('encodeArgs: encoding h265 scales, constrains quality and tags hvc1', 
   assertEquals(args, [
     ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
     ...['-i', 'in.webm'],
-    ...['-map', '0:V:0'],
+    ...['-map', '0:1'],
     ...['-vf', 'scale=720:1280:flags=lanczos'],
     ...['-c:v', 'hevc_nvenc', '-preset', 'p5'],
     ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '2000000', '-bufsize', '4000000'],
@@ -431,6 +487,7 @@ Deno.test('encodeArgs: encoding h265 scales, constrains quality and tags hvc1', 
 
 Deno.test('encodeArgs: encoding h264 without scaling or audio', () => {
   const args = encodeArgs('in.mp4', 'out.mp4', {
+    videoStream: 0,
     video: { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 1_500_000 },
     audio: { kind: 'none' },
   });
@@ -438,7 +495,7 @@ Deno.test('encodeArgs: encoding h264 without scaling or audio', () => {
   assertEquals(args, [
     ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
     ...['-i', 'in.mp4'],
-    ...['-map', '0:V:0'],
+    ...['-map', '0:0'],
     ...['-c:v', 'h264_nvenc', '-preset', 'p5'],
     ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '1500000', '-bufsize', '3000000'],
     ...['-profile:v', 'high', '-pix_fmt', 'yuv420p'],
@@ -480,11 +537,12 @@ Deno.test('gifArgs is the animated AVIF recipe, capped at 480 high without upsca
 Deno.test('describePlan fits a plan on one line', () => {
   const cases: ReadonlyArray<readonly [EncodePlan, string]> = [
     [
-      { video: { kind: 'copy', codec: 'h265' }, audio: { kind: 'copy' } },
+      { videoStream: 0, video: { kind: 'copy', codec: 'h265' }, audio: { kind: 'copy' } },
       'video: copy h265, audio: copy',
     ],
     [
       {
+        videoStream: 0,
         video: { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
         audio: { kind: 'encode', bitrate: 96_000 },
       },
@@ -492,6 +550,7 @@ Deno.test('describePlan fits a plan on one line', () => {
     ],
     [
       {
+        videoStream: 0,
         video: {
           kind: 'encode',
           codec: 'h264',

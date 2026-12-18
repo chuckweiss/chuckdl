@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes, assertThrows } from '@std/assert';
-import { type Env, loadConfig } from './config.ts';
+import { type Env, loadConfig, logFilePath } from './config.ts';
 
 const TOKEN = 'token-zz9plural-1';
 
@@ -28,8 +28,13 @@ Deno.test('defaults: only a token gives an upload-only bot', () => {
   assertEquals(loadConfig({ DISCORD_TOKEN: TOKEN }), {
     discordToken: TOKEN,
     media: { codec: 'h265', quality: 'low' },
-    logFile: 'chuckdl.log',
   });
+});
+
+Deno.test('the log file is known without a valid configuration', () => {
+  assertEquals(logFilePath({}), 'chuckdl.log');
+  assertEquals(logFilePath({ LOG_FILE: ' ' }), 'chuckdl.log');
+  assertEquals(logFilePath({ LOG_FILE: 'C:\\logs\\bot.log' }), 'C:\\logs\\bot.log');
 });
 
 Deno.test('blank and whitespace-only values count as unset', () => {
@@ -44,7 +49,6 @@ Deno.test('blank and whitespace-only values count as unset', () => {
   assertEquals(config, {
     discordToken: TOKEN,
     media: { codec: 'h265', quality: 'low' },
-    logFile: 'chuckdl.log',
   });
 });
 
@@ -62,7 +66,6 @@ Deno.test('every variable is read', () => {
   assertEquals(config, {
     discordToken: TOKEN,
     media: { codec: 'h264', quality: 'low', cookiesFromBrowser: 'firefox' },
-    logFile: 'C:\\logs\\bot.log',
     share: {
       ...R2_CONFIG,
       videoOrigin: 'https://pub-123.r2.dev',

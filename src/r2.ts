@@ -1,22 +1,46 @@
-/** Cloudflare R2 as `Storage`, through its S3 API. */
+/** Cloudflare R2 as a `Store`, through its S3 API. */
 
 import { AwsClient } from 'aws4fetch';
-import type { MediaFile, ShareConfig, Storage } from './types.ts';
+import { MINUTE, SECOND, span } from './format.ts';
+import type { MediaFile, ShareConfig, Store } from './types.ts';
 
 /** Enough of an error response to explain it, without dumping a whole HTML page into the log. */
 const ERROR_BODY_LIMIT = 500;
 
-export const createR2Storage = (
+/** How long each kind of request may take, in milliseconds. */
+export type R2Timeouts = Readonly<{ head: number; put: number }>;
+
+/**
+ * Deno's fetch has no deadline of its own, and a connection that stalls (the PC slept, the
+ * network changed) would otherwise leave the upload, and everyone waiting on it, hanging.
+ */
+const TIMEOUTS: R2Timeouts = { head: 30 * SECOND, put: 15 * MINUTE };
+
+export const createR2Store = (
   config: ShareConfig,
   fetch: typeof globalThis.fetch = globalThis.fetch,
-): Storage => {
+  timeouts: R2Timeouts = TIMEOUTS,
+): Store => {
   const { accountId, accessKeyId, secretAccessKey, bucket } = config.r2;
   const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto' });
   const bucketUrl = `https://${accountId}.r2.cloudflarestorage.com/${encodeURIComponent(bucket)}`;
 
   // Only aws4fetch's signing is used; its own fetch would retry and bypass the injected one.
-  const send = async (key: string, init: RequestInit): Promise<Response> =>
-    await fetch(await signer.sign(`${bucketUrl}/${encodeURIComponent(key)}`, init));
+  const send = async (
+    method: 'HEAD' | 'PUT',
+    key: string,
+    timeoutMs: number,
+    init: RequestInit = {},
+  ): Promise<Response> => {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const url = `${bucketUrl}/${encodeURIComponent(key)}`;
+    try {
+      return await fetch(await signer.sign(url, { ...init, method, signal }));
+    } catch (cause) {
+      if (!signal.aborted) throw cause;
+      throw new Error(`R2 ${method} ${key} timed out after ${span(timeoutMs)}`, { cause });
+    }
+  };
 
   const failure = async (method: string, key: string, response: Response): Promise<Error> => {
     const body = (await response.text().catch(() => '')).trim().slice(0, ERROR_BODY_LIMIT);
@@ -26,7 +50,7 @@ export const createR2Storage = (
   };
 
   const has = async (key: string): Promise<boolean> => {
-    const response = await send(key, { method: 'HEAD' });
+    const response = await send('HEAD', key, timeouts.head);
     if (response.status === 404) return false;
     if (response.ok) return true;
     throw await failure('HEAD', key, response);
@@ -37,8 +61,7 @@ export const createR2Storage = (
     // sends chunked transfer encoding, which PutObject rejects. A 720p low-bitrate video fits in
     // memory comfortably; hours-long ones would want a multipart upload instead.
     const body = await Deno.readFile(file.path);
-    const response = await send(key, {
-      method: 'PUT',
+    const response = await send('PUT', key, timeouts.put, {
       headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(body.byteLength) },
       body,
     });

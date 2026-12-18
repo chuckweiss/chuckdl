@@ -1,6 +1,8 @@
 /** yt-dlp: metadata probes, downloads and self-update. */
 
 import type { MediaOptions, VideoInfo } from './types.ts';
+import { MINUTE } from './format.ts';
+import { isRecord, parseHttpUrl, positive, text } from './narrow.ts';
 import { run } from './process.ts';
 
 const YT_DLP = 'yt-dlp';
@@ -17,6 +19,12 @@ const OUTPUT_TEMPLATE = '%(extractor)s-%(id)s.%(ext)s';
  */
 const PRINT_FINAL_PATH = 'after_move:%(filepath)j';
 
+/** A probe that has not answered by now never will; Discord's own patience ends long before. */
+const PROBE_TIMEOUT = 2 * MINUTE;
+/** Generous for anything a person would share, and short enough that a stalled download ends. */
+const DOWNLOAD_TIMEOUT = 30 * MINUTE;
+const UPDATE_TIMEOUT = 5 * MINUTE;
+
 /**
  * Shared by every invocation that touches a video.
  *
@@ -32,33 +40,16 @@ const BASE_ARGS: readonly string[] = [
   '!is_live',
 ];
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const text = (value: unknown): string | undefined =>
-  typeof value === 'string' && value !== '' ? value : undefined;
-
-const positive = (value: unknown): number | undefined =>
-  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
-
-const isHttpUrl = (value: string): boolean => {
-  const protocol = URL.canParse(value) ? new URL(value).protocol : '';
-  return protocol === 'http:' || protocol === 'https:';
-};
-
 /**
  * The url as the trailing positional argument. It comes from Discord users, so it is
  * refused unless it is http(s), and it only ever follows `--`: yt-dlp can then never
  * read it as an option such as `--exec`.
  */
 const urlArgs = (url: string): string[] => {
-  if (!isHttpUrl(url)) throw new Error(`Not an http(s) URL: ${url}`);
-  return ['--', url];
+  const href = parseHttpUrl(url);
+  if (href === undefined) throw new Error(`Not an http(s) URL: ${url}`);
+  return ['--', href];
 };
-
-/** Drops absent values, so optional fields are missing rather than present and `undefined`. */
-const compact = <T extends Record<string, unknown>>(record: T): T =>
-  Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)) as T;
 
 /** Pure. Format selection shared by probe and download, so the probed width/height describe the file we will fetch. */
 export const selectionArgs = (options: MediaOptions): string[] => [
@@ -105,17 +96,19 @@ export const parseVideoInfo = (url: string, json: unknown): VideoInfo => {
   const id = text(info.id);
   if (!extractor || !id) throw new Error(`yt-dlp did not identify a video at ${url}`);
 
-  const thumbnail = text(info.thumbnail);
-  return compact({
+  // The thumbnail ends up in a page other people load, so it has to be a web address too.
+  const thumbnail = parseHttpUrl(text(info.thumbnail) ?? '');
+  const width = positive(info.width);
+  const height = positive(info.height);
+  return {
     url,
     extractor,
     id,
     title: text(info.title) ?? id,
-    thumbnail: thumbnail && isHttpUrl(thumbnail) ? thumbnail : undefined,
-    width: positive(info.width),
-    height: positive(info.height),
-    durationSeconds: positive(info.duration),
-  });
+    ...(thumbnail === undefined ? {} : { thumbnail }),
+    ...(width === undefined ? {} : { width }),
+    ...(height === undefined ? {} : { height }),
+  };
 };
 
 /** Pure. The video yt-dlp described on stdout; nothing at all means the filter skipped it. */
@@ -141,17 +134,24 @@ export const parseDownloadOutput = (url: string, stdout: string): string => {
 
 /** Metadata only (`yt-dlp -j`). Downloads nothing. */
 export const probe = async (url: string, options: MediaOptions): Promise<VideoInfo> =>
-  parseProbeOutput(url, await run(YT_DLP, probeArgs(url, options)));
+  parseProbeOutput(
+    url,
+    await run(YT_DLP, probeArgs(url, options), { timeoutMs: PROBE_TIMEOUT }),
+  );
 
 /** Downloads `url` into `dir` and resolves to the downloaded file's path. */
 export const download = async (
   url: string,
   dir: string,
   options: MediaOptions,
-): Promise<string> => parseDownloadOutput(url, await run(YT_DLP, downloadArgs(url, dir, options)));
+): Promise<string> =>
+  parseDownloadOutput(
+    url,
+    await run(YT_DLP, downloadArgs(url, dir, options), { timeoutMs: DOWNLOAD_TIMEOUT }),
+  );
 
 /** Updates yt-dlp in place (`yt-dlp -U`) and resolves to its one-line summary. */
 export const selfUpdate = async (): Promise<string> => {
-  const stdout = await run(YT_DLP, ['--ignore-config', '-U']);
+  const stdout = await run(YT_DLP, ['--ignore-config', '-U'], { timeoutMs: UPDATE_TIMEOUT });
   return stdout.split('\n').at(-1)?.trim() ?? '';
 };

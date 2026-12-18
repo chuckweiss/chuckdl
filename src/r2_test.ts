@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertMatch, assertRejects } from '@std/assert';
-import { createR2Storage } from './r2.ts';
+import { createR2Store } from './r2.ts';
 import type { ShareConfig } from './types.ts';
 
 const config: ShareConfig = {
@@ -41,15 +41,15 @@ const assertSigned = (request: Request) => {
 };
 
 Deno.test('r2: url is the public origin plus the key', () => {
-  const storage = createR2Storage(config, recordingFetch(() => new Response()).fetch);
-  assertEquals(storage.url('youtube-abc.mp4'), 'https://v.example.com/youtube-abc.mp4');
+  const store = createR2Store(config, recordingFetch(() => new Response()).fetch);
+  assertEquals(store.url('youtube-abc.mp4'), 'https://v.example.com/youtube-abc.mp4');
 });
 
 Deno.test('r2: has sends a signed HEAD to the bucket endpoint', async () => {
   const { fetch, requests } = recordingFetch(() => new Response(null, { status: 200 }));
-  const storage = createR2Storage(config, fetch);
+  const store = createR2Store(config, fetch);
 
-  assertEquals(await storage.has('youtube-abc.mp4'), true);
+  assertEquals(await store.has('youtube-abc.mp4'), true);
   const [request] = requests;
   assert(request);
   assertEquals(request.method, 'HEAD');
@@ -68,15 +68,15 @@ Deno.test('r2: has maps statuses', async (t) => {
     await t.step(`${status} -> ${expected}`, async () => {
       const body = status === 404 || status === 200 ? null : 'AccessDenied';
       const { fetch } = recordingFetch(() => new Response(body, { status }));
-      const storage = createR2Storage(config, fetch);
+      const store = createR2Store(config, fetch);
       if (expected === 'throws') {
         await assertRejects(
-          () => storage.has('k.mp4'),
+          () => store.has('k.mp4'),
           Error,
           `failed with ${status}: AccessDenied`,
         );
       } else {
-        assertEquals(await storage.has('k.mp4'), expected);
+        assertEquals(await store.has('k.mp4'), expected);
       }
     });
   }
@@ -85,10 +85,10 @@ Deno.test('r2: has maps statuses', async (t) => {
 Deno.test('r2: put sends a signed PUT with the file, its type and its length', async () => {
   const bytes = new TextEncoder().encode('not really an mp4');
   const { fetch, requests } = recordingFetch(() => new Response(null, { status: 200 }));
-  const storage = createR2Storage(config, fetch);
+  const store = createR2Store(config, fetch);
 
   await withFile(bytes, async (path) => {
-    await storage.put('youtube-abc.mp4', { path, bytes: bytes.byteLength });
+    await store.put('youtube-abc.mp4', { path, bytes: bytes.byteLength });
   });
 
   const [request] = requests;
@@ -103,14 +103,44 @@ Deno.test('r2: put sends a signed PUT with the file, its type and its length', a
 
 Deno.test('r2: put throws with the status and body on failure', async () => {
   const { fetch } = recordingFetch(() => new Response('<Error>SlowDown</Error>', { status: 503 }));
-  const storage = createR2Storage(config, fetch);
+  const store = createR2Store(config, fetch);
   await withFile(new Uint8Array(4), async (path) => {
     await assertRejects(
-      () => storage.put('k.mp4', { path, bytes: 4 }),
+      () => store.put('k.mp4', { path, bytes: 4 }),
       Error,
       'R2 PUT k.mp4 failed with 503: <Error>SlowDown</Error>',
     );
   });
+});
+
+Deno.test('r2: a request that never answers ends at its deadline', async () => {
+  // What a stalled connection looks like to fetch: nothing, until the request's signal gives up.
+  const stalled = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const { signal } = new Request(input, init);
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason));
+    });
+  };
+  const store = createR2Store(config, stalled, { head: 20, put: 40 });
+
+  const head = await assertRejects(
+    () => store.has('k.mp4'),
+    Error,
+    'R2 HEAD k.mp4 timed out after 0.02 s',
+  );
+  assert(head.cause instanceof DOMException);
+  await withFile(new Uint8Array(4), async (path) => {
+    await assertRejects(
+      () => store.put('k.mp4', { path, bytes: 4 }),
+      Error,
+      'R2 PUT k.mp4 timed out after 0.04 s',
+    );
+  });
+});
+
+Deno.test('r2: a failure that is not the deadline is passed on as it is', async () => {
+  const offline = () => Promise.reject(new TypeError('fetch failed'));
+  await assertRejects(() => createR2Store(config, offline).has('k.mp4'), TypeError, 'fetch failed');
 });
 
 Deno.test('r2: put goes out on the wire with Content-Length, not chunked', async () => {
@@ -135,7 +165,7 @@ Deno.test('r2: put goes out on the wire with Content-Length, not chunked', async
   try {
     const bytes = new Uint8Array(256 * 1024).fill(7);
     await withFile(bytes, async (path) => {
-      await createR2Storage(config, toLoopback).put('k.mp4', { path, bytes: bytes.byteLength });
+      await createR2Store(config, toLoopback).put('k.mp4', { path, bytes: bytes.byteLength });
     });
   } finally {
     await server.shutdown();

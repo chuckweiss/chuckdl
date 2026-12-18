@@ -1,6 +1,8 @@
 /** ffprobe and ffmpeg: what a file is, what to do with it, and the arguments that do it. */
 
-import type { Codec, Quality } from './types.ts';
+import type { Codec, Encoding, Quality } from './types.ts';
+import { MINUTE } from './format.ts';
+import { isRecord, positive, text } from './narrow.ts';
 import { run } from './process.ts';
 
 const FFMPEG = 'ffmpeg';
@@ -39,7 +41,7 @@ const VBV_SECONDS = 2;
 
 const ENCODER: Readonly<Record<Codec, string>> = { h264: 'h264_nvenc', h265: 'hevc_nvenc' };
 
-/** The profiles every Discord client and iPhone decodes: 8-bit 4:2:0. */
+/** 8-bit 4:2:0: of each codec's profiles, the one the most players decode. */
 const PROFILE: Readonly<Record<Codec, string>> = { h264: 'high', h265: 'main' };
 
 /** ffprobe's name for each codec. */
@@ -51,6 +53,18 @@ const PLAYABLE_PIXEL_FORMATS: readonly string[] = ['yuv420p', 'yuvj420p'];
 /** Height of the animated AVIF. Shorter sources keep their own height. */
 const GIF_HEIGHT = 480;
 
+/**
+ * Under the ceiling an encode gets. The ceiling follows the source down, and a still picture
+ * with music arrives at a few tens of kbit/s: held to that, the two-second buffer cannot fit
+ * one 720p keyframe and the picture turns to blocks. Chosen, not measured.
+ */
+const MIN_MAX_BITRATE = 250_000;
+
+/** Reading a local file's headers takes well under a second. */
+const PROBE_TIMEOUT = MINUTE;
+/** NVENC runs many times faster than real time; a pass still going after this is stuck. */
+const ENCODE_TIMEOUT = 30 * MINUTE;
+
 const QUIET_ARGS: readonly string[] = ['-hide_banner', '-loglevel', 'error', '-nostats', '-y'];
 
 export type Size = Readonly<{ width: number; height: number }>;
@@ -60,6 +74,8 @@ export type MediaProbe = Readonly<{
   bytes: number;
   /** Width and height are as displayed, i.e. after any rotation the container asks for. */
   video?: Readonly<{
+    /** The stream's index in the file, so ffmpeg can be told to take this one and no other. */
+    index: number;
     codec: string;
     width: number;
     height: number;
@@ -90,10 +106,12 @@ export type AudioPlan =
   | Readonly<{ kind: 'encode'; bitrate: number }>;
 
 /** What one ffmpeg pass does to each stream. */
-export type EncodePlan = Readonly<{ video: VideoPlan; audio: AudioPlan }>;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+export type EncodePlan = Readonly<{
+  /** Index of the source stream the video plan was made for. */
+  videoStream: number;
+  video: VideoPlan;
+  audio: AudioPlan;
+}>;
 
 /** ffprobe prints most numbers as strings. */
 const numeric = (value: unknown): number | undefined => {
@@ -101,17 +119,7 @@ const numeric = (value: unknown): number | undefined => {
   return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
 };
 
-const positive = (value: unknown): number | undefined => {
-  const parsed = numeric(value);
-  return parsed !== undefined && parsed > 0 ? parsed : undefined;
-};
-
-const text = (value: unknown): string | undefined =>
-  typeof value === 'string' && value !== '' ? value : undefined;
-
-/** Drops absent values, so optional fields are missing rather than present and `undefined`. */
-const compact = <T extends Record<string, unknown>>(record: T): T =>
-  Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)) as T;
+const amount = (value: unknown): number | undefined => positive(numeric(value));
 
 /** Cover art is a video stream too, as far as the container is concerned. */
 const isVideo = (stream: Record<string, unknown>): boolean =>
@@ -124,6 +132,38 @@ const isSideways = (stream: Record<string, unknown>): boolean => {
   return sideData.filter(isRecord).some((entry) =>
     Math.abs(numeric(entry.rotation) ?? 0) % 180 === 90
   );
+};
+
+const videoOf = (
+  stream: Record<string, unknown>,
+  position: number,
+  format: Record<string, unknown>,
+): MediaProbe['video'] => {
+  const codedWidth = amount(stream.width);
+  const codedHeight = amount(stream.height);
+  if (codedWidth === undefined || codedHeight === undefined) return undefined;
+
+  const sideways = isSideways(stream);
+  const pixelFormat = text(stream.pix_fmt);
+  const bitrate = amount(stream.bit_rate) ?? amount(format.bit_rate);
+  const frames = amount(stream.nb_frames);
+  return {
+    index: numeric(stream.index) ?? position,
+    codec: text(stream.codec_name) ?? 'unknown',
+    width: sideways ? codedHeight : codedWidth,
+    height: sideways ? codedWidth : codedHeight,
+    ...(pixelFormat === undefined ? {} : { pixelFormat }),
+    ...(bitrate === undefined ? {} : { bitrate }),
+    ...(frames === undefined ? {} : { frames }),
+  };
+};
+
+const audioOf = (stream: Record<string, unknown>): NonNullable<MediaProbe['audio']> => {
+  const bitrate = amount(stream.bit_rate);
+  return {
+    codec: text(stream.codec_name) ?? 'unknown',
+    ...(bitrate === undefined ? {} : { bitrate }),
+  };
 };
 
 const even = (value: number): number => Math.max(2, Math.floor(value / 2) * 2);
@@ -147,37 +187,25 @@ export const parseMediaProbe = (json: unknown): MediaProbe => {
   const video = videos.find((stream) => numeric(stream.nb_frames) !== 1) ?? videos[0];
   const audio = streams.find((stream) => stream.codec_type === 'audio');
 
-  const codedWidth = positive(video?.width);
-  const codedHeight = positive(video?.height);
-  const sideways = video !== undefined && isSideways(video);
+  const probedVideo = video && videoOf(video, streams.indexOf(video), format);
 
-  return compact({
-    durationSeconds: positive(format.duration) ?? 0,
-    bytes: positive(format.size) ?? 0,
-    video: video && codedWidth && codedHeight
-      ? compact({
-        codec: text(video.codec_name) ?? 'unknown',
-        width: sideways ? codedHeight : codedWidth,
-        height: sideways ? codedWidth : codedHeight,
-        pixelFormat: text(video.pix_fmt),
-        bitrate: positive(video.bit_rate) ?? positive(format.bit_rate),
-        frames: positive(video.nb_frames),
-      })
-      : undefined,
-    audio: audio
-      ? compact({ codec: text(audio.codec_name) ?? 'unknown', bitrate: positive(audio.bit_rate) })
-      : undefined,
-  });
+  // Absent fields are left out, never set to `undefined`.
+  return {
+    durationSeconds: amount(format.duration) ?? 0,
+    bytes: amount(format.size) ?? 0,
+    ...(probedVideo ? { video: probedVideo } : {}),
+    ...(audio ? { audio: audioOf(audio) } : {}),
+  };
 };
 
-/** Pure. */
+/** Pure. Arguments that print, as JSON, exactly the fields `parseMediaProbe` reads. */
 export const probeArgs = (path: string): string[] => [
   '-v',
   'error',
   '-show_entries',
   [
     'format=duration,size,bit_rate',
-    'stream=codec_type,codec_name,width,height,pix_fmt,bit_rate,nb_frames',
+    'stream=index,codec_type,codec_name,width,height,pix_fmt,bit_rate,nb_frames',
     'stream_disposition=attached_pic',
     'stream_side_data=rotation',
   ].join(':'),
@@ -188,7 +216,7 @@ export const probeArgs = (path: string): string[] => [
 
 /** What ffprobe says about the file at `path`. */
 export const probeFile = async (path: string): Promise<MediaProbe> =>
-  parseMediaProbe(JSON.parse(await run(FFPROBE, probeArgs(path))));
+  parseMediaProbe(JSON.parse(await run(FFPROBE, probeArgs(path), { timeoutMs: PROBE_TIMEOUT })));
 
 const planVideo = (
   video: NonNullable<MediaProbe['video']>,
@@ -210,7 +238,7 @@ const planVideo = (
     cq,
     // Never more than the source spent: at cq 32 a detailed 1.5 Mbit/s h264 short came out
     // as 1.6 Mbit/s of h265, bigger than the file it was made from.
-    maxBitrate: Math.min(maxBitrate, video.bitrate ?? maxBitrate),
+    maxBitrate: Math.max(MIN_MAX_BITRATE, Math.min(maxBitrate, video.bitrate ?? maxBitrate)),
     ...(resized ? { scale: size } : {}),
   };
 };
@@ -229,13 +257,11 @@ const planAudio = (audio: MediaProbe['audio'], tier: Tier): AudioPlan => {
  * resolution cap and bitrate ceiling, and 8-bit 4:2:0. Audio is copied when it is AAC
  * at a bitrate the tier can live with.
  */
-export const planEncode = (
-  probe: MediaProbe,
-  target: Readonly<{ codec: Codec; quality: Quality }>,
-): EncodePlan => {
+export const planEncode = (probe: MediaProbe, target: Encoding): EncodePlan => {
   if (!probe.video) throw new Error('The download has no video stream');
   const tier = TIERS[target.quality];
   return {
+    videoStream: probe.video.index,
     video: planVideo(probe.video, target.codec, tier),
     audio: planAudio(probe.audio, tier),
   };
@@ -283,9 +309,9 @@ export const encodeArgs = (input: string, output: string, plan: EncodePlan): str
   ...QUIET_ARGS,
   '-i',
   input,
-  // `V` is video that is not cover art.
+  // By index, so this is the very stream the plan was made for, whatever else the file holds.
   '-map',
-  '0:V:0',
+  `0:${plan.videoStream}`,
   ...videoArgs(plan.video),
   ...audioArgs(plan.audio),
   '-sn',
@@ -348,7 +374,7 @@ export const describePlan = (plan: EncodePlan): string => {
   return `video: ${videoPart}, audio: ${audioPart}`;
 };
 
-/** Runs one ffmpeg pass described by `args`. */
+/** One ffmpeg pass. `args` come from `encodeArgs` or `gifArgs`. */
 export const ffmpeg = async (args: readonly string[]): Promise<void> => {
-  await run(FFMPEG, args);
+  await run(FFMPEG, args, { timeoutMs: ENCODE_TIMEOUT });
 };

@@ -1,10 +1,16 @@
 /** Running external programs and scoping temporary directories. */
 
+import { dirname, join } from '@std/path';
+import { span } from './format.ts';
+
 export type RunOptions = Readonly<{
-  signal?: AbortSignal;
+  /** The program is killed, and the run rejects, once it has taken this long. */
+  timeoutMs: number;
 }>;
 
 const STDERR_TAIL_LINES = 12;
+
+const TEMP_PREFIX = 'chuckdl_';
 
 /** The last `lines` lines of `text`. Progress bars redraw with a bare `\r`, so that counts as a break. */
 const tail = (text: string, lines: number): string =>
@@ -14,23 +20,26 @@ const tail = (text: string, lines: number): string =>
  * Runs `command` with `args`, never through a shell, and resolves to its trimmed stdout.
  *
  * A non-zero exit rejects with the end of stderr, which is where yt-dlp and ffmpeg
- * put the line that explains the failure.
+ * put the line that explains the failure. Every run has a deadline: a program that never
+ * exits would otherwise hold its request, and everyone waiting on the same video, forever.
  */
 export const run = async (
   command: string,
   args: readonly string[],
-  options: RunOptions = {},
+  { timeoutMs }: RunOptions,
 ): Promise<string> => {
+  const signal = AbortSignal.timeout(timeoutMs);
   const { success, code, stdout, stderr } = await new Deno.Command(command, {
     args: [...args],
     stdin: 'null',
     stdout: 'piped',
     stderr: 'piped',
-    signal: options.signal,
+    signal,
   }).output();
 
   const decoder = new TextDecoder();
   if (!success) {
+    if (signal.aborted) throw new Error(`${command} timed out after ${span(timeoutMs)}`);
     const reason = tail(decoder.decode(stderr), STDERR_TAIL_LINES);
     throw new Error(`${command} exited with code ${code}\n${reason}`);
   }
@@ -40,11 +49,43 @@ export const run = async (
 
 /** Runs `use` with a fresh temporary directory, removed afterwards whether `use` succeeded or not. */
 export const withTempDir = async <T>(use: (dir: string) => Promise<T>): Promise<T> => {
-  const dir = await Deno.makeTempDir({ prefix: 'chuckdl_' });
+  const dir = await Deno.makeTempDir({ prefix: TEMP_PREFIX });
   try {
     return await use(dir);
   } finally {
-    // A leftover temp directory is not worth failing the request over.
+    // A leftover temp directory is not worth failing the request over; the next boot sweeps it.
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
+};
+
+/** Where `withTempDir` makes its directories. Asked by making one, so the two can never disagree. */
+const tempRoot = async (): Promise<string> => {
+  const dir = await Deno.makeTempDir({ prefix: TEMP_PREFIX });
+  await Deno.remove(dir);
+  return dirname(dir);
+};
+
+/**
+ * Removes the temp directories earlier runs left behind and resolves to their names.
+ *
+ * A directory outlives its request when the process is killed mid-download, or when another
+ * program (a virus scanner, say) still has the video open at clean-up time. Only directories
+ * untouched for `olderThanMs` go, so one that another process is working in is left alone.
+ */
+export const sweepTempDirs = async (olderThanMs: number, root?: string): Promise<string[]> => {
+  const parent = root ?? await tempRoot();
+  const cutoff = Date.now() - olderThanMs;
+  const removed: string[] = [];
+
+  for await (const entry of Deno.readDir(parent)) {
+    if (!entry.isDirectory || !entry.name.startsWith(TEMP_PREFIX)) continue;
+    const path = join(parent, entry.name);
+    const modified = (await Deno.stat(path).catch(() => undefined))?.mtime?.getTime();
+    if (modified === undefined || modified > cutoff) continue;
+    // One that still cannot be removed is tried again at the next boot.
+    const gone = await Deno.remove(path, { recursive: true }).then(() => true, () => false);
+    if (gone) removed.push(entry.name);
+  }
+
+  return removed;
 };

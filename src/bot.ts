@@ -2,11 +2,11 @@
  * The Discord side: one `/dl` slash command, answered by downloading a video and either
  * linking to it (when link sharing is set up) or attaching it.
  *
- * Command definitions, request parsing, per-mode handlers and reply formatting are data and
- * plain functions; `createDiscordBot` only wires discordeno's events to them.
+ * The command definition, request parsing and reply text are data and plain functions;
+ * `createDiscordBot` only wires discordeno's events to them.
  */
 
-import { retry, RetryError } from '@std/async';
+import { retry, RetryError, type RetryOptions } from '@std/async';
 import { basename } from '@std/path';
 import {
   ApplicationCommandOptionTypes,
@@ -20,12 +20,17 @@ import {
   InteractionTypes,
   MessageFlags,
 } from 'discordeno';
+import { MINUTE, SECOND, seconds, userMessage } from './format.ts';
+import { isRecord, parseHttpUrl } from './narrow.ts';
 import { withTempDir } from './process.ts';
-import type { Config, Logger, Media, MediaFile, Share } from './types.ts';
+import type { Logger, Media, Share } from './types.ts';
 
-export type BotDeps = Readonly<{ config: Config; media: Media; share?: Share; log: Logger }>;
+export type BotDeps = Readonly<{ token: string; media: Media; share?: Share; log: Logger }>;
 
-export type DiscordBot = Readonly<{ start: () => Promise<void> }>;
+export type DiscordBot = Readonly<{
+  /** Connects to Discord, trying again for a while when it cannot be reached. */
+  start: () => Promise<void>;
+}>;
 
 /** How the result is delivered. */
 export type Mode = 'link' | 'file' | 'gif';
@@ -43,27 +48,6 @@ export type CommandData = Readonly<{
   options?: readonly Readonly<{ name: string; value?: string | number | boolean }>[];
 }>;
 
-/** A file to attach, already read into memory. */
-export type Attachment = Readonly<{ name: string; bytes: Uint8Array<ArrayBuffer> }>;
-
-/** What to put in the deferred reply, independent of discordeno's payload shape. */
-export type Reply = Readonly<{
-  content?: string;
-  attachment?: Attachment;
-  /** Error replies quote URLs; previews of them would only be noise. */
-  suppressEmbeds?: boolean;
-}>;
-
-export type HandlerContext = Readonly<{
-  media: Media;
-  share?: Share;
-  /** Largest attachment Discord accepts here, in bytes, when it said so. */
-  uploadLimit?: number;
-}>;
-
-/** Does the work for one mode and describes the reply. Throws on failure. */
-export type Handler = (url: string, context: HandlerContext) => Promise<Reply>;
-
 /**
  * The slice of a discordeno interaction that answering `/dl` needs, so the whole flow can
  * run against a fake.
@@ -76,7 +60,7 @@ export type Responder = Readonly<{
   respondPrivately: (data: InteractionCallbackData) => Promise<unknown>;
 }>;
 
-export const COMMAND_NAME = 'dl';
+const COMMAND_NAME = 'dl';
 
 /** Discord rejects message content longer than this. */
 export const MESSAGE_LIMIT = 2000;
@@ -91,10 +75,10 @@ const MODE_LABELS: Readonly<Record<Mode, string>> = {
 const NO_MENTIONS = { parse: [] };
 
 /** The modes on offer: a link needs link sharing. */
-export const modesFor = (canShare: boolean): readonly Mode[] =>
+const modesFor = (canShare: boolean): readonly Mode[] =>
   canShare ? ['link', 'file', 'gif'] : ['file', 'gif'];
 
-export const defaultMode = (canShare: boolean): Mode => canShare ? 'link' : 'file';
+const defaultMode = (canShare: boolean): Mode => canShare ? 'link' : 'file';
 
 const isMode = (value: unknown, canShare: boolean): value is Mode =>
   modesFor(canShare).some((mode) => mode === value);
@@ -130,18 +114,14 @@ export const commandsFor = (canShare: boolean): CreateSlashApplicationCommand[] 
   ],
 }];
 
-const isWebUrl = (text: string): boolean => {
-  const url = URL.parse(text);
-  return url !== null && (url.protocol === 'http:' || url.protocol === 'https:');
-};
-
 /** Turns `/dl` options into a request, or into a message for the user explaining what is wrong. */
 export const parseRequest = (data: CommandData, canShare: boolean): ParseResult => {
   const option = (name: string) =>
     data.options?.find((candidate) => candidate.name === name)?.value;
 
-  const url = option('url');
-  if (typeof url !== 'string' || !isWebUrl(url.trim())) {
+  const given = option('url');
+  const url = typeof given === 'string' ? parseHttpUrl(given) : undefined;
+  if (url === undefined) {
     return { ok: false, message: 'That is not a web link. Give a URL starting with https://' };
   }
 
@@ -152,12 +132,12 @@ export const parseRequest = (data: CommandData, canShare: boolean): ParseResult 
     return {
       ok: false,
       message: mode === 'link'
-        ? 'Link sharing is not set up on this bot. Use `as: Upload the video file` instead.'
+        ? `Link sharing is not set up on this bot. Use \`as: ${MODE_LABELS.file}\` instead.`
         : `Unknown option \`as: ${String(mode)}\`.`,
     };
   }
 
-  return { ok: true, request: { url: url.trim(), mode } };
+  return { ok: true, request: { url, mode } };
 };
 
 /** `text` cut to at most `max` UTF-16 units, marked with an ellipsis, never splitting a surrogate pair. */
@@ -180,41 +160,24 @@ export const escapeMarkdown = (text: string): string =>
 export const linkReply = (title: string, videoUrl: string): string => {
   const budget = MESSAGE_LIMIT - videoUrl.length - '[]()'.length;
   const escaped = escapeMarkdown(title.replace(/\s+/g, ' ').trim() || 'Video');
-  let text = truncate(escaped, budget);
+  const cut = truncate(escaped, budget);
   // A cut between a backslash and the character it escapes would escape the closing `]`.
-  const trailing = /\\+(?=…$)/.exec(text)?.[0].length ?? 0;
-  if (trailing % 2 === 1) text = `${text.slice(0, -2)}…`;
+  const trailing = /\\+(?=…$)/.exec(cut)?.[0].length ?? 0;
+  const text = trailing % 2 === 1 ? `${cut.slice(0, -2)}…` : cut;
   return `[${text}](${videoUrl})`;
 };
 
-const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === 'object' && value !== null;
-
-/**
- * A readable message for anything that was thrown. discordeno's REST errors say only
- * "Failed to send request to discord." and keep Discord's answer in `cause`.
- */
-export const errorMessage = (error: unknown): string => {
-  if (error instanceof RetryError) return errorMessage(error.cause);
-  if (!(error instanceof Error)) return String(error);
-  const { cause } = error;
-  if (cause === undefined) return error.message;
-  const detail = cause instanceof Error
-    ? cause.message
-    : isRecord(cause)
-    ? JSON.stringify(cause)
-    : String(cause);
-  return `${error.message}\n${detail}`;
-};
-
 /** What discordeno's REST errors keep in `cause`: Discord's status and response body. */
-const restFailure = (error: unknown): Readonly<Record<string, unknown>> | undefined =>
+const restFailure = (error: unknown): Record<string, unknown> | undefined =>
   error instanceof Error && isRecord(error.cause) ? error.cause : undefined;
 
-/** Worth another try: network trouble and Discord-side 5xx, but not a 4xx such as 413. */
+/**
+ * Worth another try: a 5xx from Discord, or no answer at all, which discordeno reports as
+ * status 999. Never a 4xx such as 413, and never an error that did not come from a request.
+ */
 export const isTransient = (error: unknown): boolean => {
   const status = restFailure(error)?.status;
-  return typeof status !== 'number' || status >= 500;
+  return typeof status === 'number' && status >= 500;
 };
 
 /** Discord refused an upload for its size: HTTP 413, or JSON error code 40005. */
@@ -224,162 +187,147 @@ export const isTooLarge = (error: unknown): boolean => {
   return typeof failure?.body === 'string' && /"code"\s*:\s*40005\b/.test(failure.body);
 };
 
-/** `Failed to download <url>` and the error in a code block, within Discord's length limit. */
+/** `Failed to download <url>` and the error's own message in a code block, within Discord's length limit. */
 export const failureReply = (url: string, error: unknown): string => {
   const header = truncate(`Failed to download ${url}`, MESSAGE_LIMIT / 2);
   const open = '\n```\n';
   const close = '\n```';
   // A literal fence inside the message would end the code block early.
-  const body = (errorMessage(error).trim() || 'Unknown error').replaceAll('```', '`\u200b`\u200b`');
+  const body = userMessage(error).replaceAll('```', '`\u200b`\u200b`');
   const room = MESSAGE_LIMIT - header.length - open.length - close.length;
   return `${header}${open}${truncate(body, room)}${close}`;
 };
 
-const MEGABYTE = 1024 * 1024;
+/** A plain sentence: the download worked, and only Discord's size limit stands in the way. */
+export const tooLargeReply = (canShare: boolean): string =>
+  'That video is too big for Discord to accept as a file here.' +
+  (canShare ? ` Try \`as: ${MODE_LABELS.link}\` instead.` : '');
 
-export const formatMegabytes = (bytes: number): string =>
-  `${Number((bytes / MEGABYTE).toFixed(1))} MB`;
-
-/** Says a file is too big to upload here; `limit` is Discord's, when it told us. */
-export const tooLargeMessage = (
-  bytes: number,
-  limit: number | undefined,
-  canShare: boolean,
-): string =>
-  `The file is ${formatMegabytes(bytes)}, ` +
-  (limit === undefined
-    ? 'too big for Discord to accept here.'
-    : `over Discord's ${formatMegabytes(limit)} upload limit here.`) +
-  (canShare ? ' Try `as: Link that plays inline` instead.' : '');
-
-/**
- * Downloads with `download` into a temp dir and reads the result into memory before the
- * dir goes away. A file over Discord's known limit is refused here instead of uploaded.
- */
-const attach = (
-  download: (dir: string) => Promise<MediaFile>,
-  { share, uploadLimit }: HandlerContext,
-): Promise<Reply> =>
-  withTempDir(async (dir) => {
-    const file = await download(dir);
-    if (uploadLimit !== undefined && file.bytes > uploadLimit) {
-      throw new Error(tooLargeMessage(file.bytes, uploadLimit, share !== undefined));
-    }
-    return { attachment: { name: basename(file.path), bytes: await Deno.readFile(file.path) } };
-  });
-
-export const handlers: Readonly<Record<Mode, Handler>> = {
-  link: async (url, { share }) => {
-    if (share === undefined) throw new Error('Link sharing is not set up on this bot.');
-    const info = await share.probe(url);
-    return { content: linkReply(info.title, await share.publish(info)) };
-  },
-  file: (url, context) => attach((dir) => context.media.video(url, dir), context),
-  gif: (url, context) => attach((dir) => context.media.gif(url, dir), context),
-};
-
-export const toCallbackData = (reply: Reply): InteractionCallbackData => ({
-  content: reply.content,
-  files: reply.attachment && [{
-    name: reply.attachment.name,
-    blob: new Blob([reply.attachment.bytes]),
-  }],
-  flags: reply.suppressEmbeds ? MessageFlags.SuppressEmbeds : undefined,
+const textMessage = (content: string, suppressEmbeds = false): InteractionCallbackData => ({
+  content,
+  flags: suppressEmbeds ? MessageFlags.SuppressEmbeds : undefined,
   allowedMentions: NO_MENTIONS,
 });
+
+/** Does the work for one request and resolves to the message that replaces "thinking…". */
+const fulfil = async (
+  { url, mode }: DlRequest,
+  { media, share }: Pick<BotDeps, 'media' | 'share'>,
+): Promise<InteractionCallbackData> => {
+  // `parseRequest` lets `link` through only when sharing is set up.
+  if (mode === 'link' && share !== undefined) {
+    const info = await share.probe(url);
+    return textMessage(linkReply(info.title, await share.publish(info)));
+  }
+
+  return await withTempDir(async (dir) => {
+    const file = await (mode === 'gif' ? media.gif(url, dir) : media.video(url, dir));
+    // Read into memory here, because the directory is gone by the time the reply is sent.
+    const blob = new Blob([await Deno.readFile(file.path)]);
+    return { files: [{ name: basename(file.path), blob }], allowedMentions: NO_MENTIONS };
+  });
+};
+
+/** `retry`, rejecting with the last attempt's own error instead of the wrapper around it. */
+const retrying = <T>(attempt: () => Promise<T>, options: RetryOptions): Promise<T> =>
+  retry(attempt, options).catch((error) => {
+    throw error instanceof RetryError ? error.cause : error;
+  });
 
 /**
  * Big uploads occasionally fail midway, so an attachment gets a few tries with backoff.
  * Never after a 4xx: a refusal for size would only re-send the whole file to be refused again.
  */
-const UPLOAD_RETRY = { maxAttempts: 4, minTimeout: 2_000, multiplier: 2, isRetriable: isTransient };
-
-const send = async (responder: Responder, reply: Reply, canShare: boolean): Promise<void> => {
-  const data = toCallbackData(reply);
-  if (reply.attachment === undefined) {
-    await responder.edit(data);
-    return;
-  }
-  const { bytes } = reply.attachment;
-  try {
-    await retry(() => responder.edit(data), UPLOAD_RETRY);
-  } catch (error) {
-    const last = error instanceof RetryError ? error.cause : error;
-    if (isTooLarge(last)) throw new Error(tooLargeMessage(bytes.length, undefined, canShare));
-    throw error;
-  }
+const UPLOAD_RETRY: RetryOptions = {
+  maxAttempts: 4,
+  minTimeout: 2 * SECOND,
+  multiplier: 2,
+  isRetriable: isTransient,
 };
 
-const seconds = (since: number): string => `${((performance.now() - since) / 1000).toFixed(1)}s`;
+const send = async (responder: Responder, data: InteractionCallbackData): Promise<void> => {
+  if (data.files === undefined) await responder.edit(data);
+  else await retrying(() => responder.edit(data), UPLOAD_RETRY);
+};
 
 /**
- * Answers one `/dl`. Never rejects: discordeno does not await event handlers, and an
- * unhandled rejection would end the process.
+ * Answers one `/dl`. Never rejects: discordeno does not await event handlers, so nobody
+ * would be there to catch it.
  */
 export const answerDl = async (
-  deps: BotDeps,
+  deps: Pick<BotDeps, 'media' | 'share' | 'log'>,
   responder: Responder,
   data: CommandData,
-  uploadLimit?: number,
 ): Promise<void> => {
-  const { media, share, log } = deps;
-  const canShare = share !== undefined;
+  const { log } = deps;
+  const canShare = deps.share !== undefined;
   const parsed = parseRequest(data, canShare);
   if (!parsed.ok) {
     log.info(`/dl rejected: ${parsed.message}`);
-    await responder.respondPrivately({ content: parsed.message, allowedMentions: NO_MENTIONS })
+    await responder.respondPrivately(textMessage(parsed.message))
       .catch((error) => log.error('Could not answer a rejected /dl', error));
     return;
   }
 
   const { url, mode } = parsed.request;
   const started = performance.now();
+  const elapsed = (): string => seconds((performance.now() - started) / SECOND);
   try {
     await responder.defer();
-    await send(responder, await handlers[mode](url, { media, share, uploadLimit }), canShare);
-    log.info(`/dl ${mode} ${url}: ok in ${seconds(started)}`);
+    await send(responder, await fulfil(parsed.request, deps));
+    log.info(`/dl ${mode} ${url}: ok in ${elapsed()}`);
   } catch (error) {
-    log.error(`/dl ${mode} ${url}: failed after ${seconds(started)}`, error);
-    await send(responder, { content: failureReply(url, error), suppressEmbeds: true }, canShare)
+    log.error(`/dl ${mode} ${url}: failed after ${elapsed()}`, error);
+    const content = isTooLarge(error) ? tooLargeReply(canShare) : failureReply(url, error);
+    // Embeds suppressed: the reply quotes the URL, and a preview of it would only be noise.
+    await responder.edit(textMessage(content, true))
       .catch((error) => log.error(`Could not report the failure of /dl ${url}`, error));
   }
 };
 
 /**
- * Discord sends the real attachment limit of the interaction's context (it grows with
- * server boosts), but discordeno's types do not know the field yet.
+ * The bot usually boots before the network is up, and nothing restarts it if it gives up,
+ * so it keeps trying for about half an hour. A refusal (a bad token is a 401) is final at once.
  */
-export const attachmentSizeLimit = (payload: object): number | undefined => {
-  const limit = 'attachment_size_limit' in payload ? payload.attachment_size_limit : undefined;
-  return typeof limit === 'number' && limit > 0 ? limit : undefined;
+const START_RETRY: RetryOptions = {
+  maxAttempts: 30,
+  minTimeout: 5 * SECOND,
+  maxTimeout: MINUTE,
+  multiplier: 2,
+  jitter: 0,
+  isRetriable: isTransient,
 };
+
+/** Runs `start` until it succeeds, saying so in the log each time Discord could not be reached. */
+export const startRetrying = (
+  start: () => Promise<void>,
+  log: Logger,
+  options: RetryOptions = START_RETRY,
+): Promise<void> =>
+  retrying(async () => {
+    try {
+      await start();
+    } catch (error) {
+      if (isTransient(error)) log.warn(`Could not reach Discord: ${userMessage(error)}`);
+      throw error;
+    }
+  }, options);
 
 /** discordeno logs its arguments console-style. */
 const formatArgs = (args: readonly unknown[]): string =>
   args.map((arg) => typeof arg === 'string' ? arg : Deno.inspect(arg, { depth: 3 })).join(' ');
 
 export const createDiscordBot = (deps: BotDeps): DiscordBot => {
-  const { config, share, log } = deps;
-  const commands = commandsFor(share !== undefined);
-  /** Filled by the interaction customizer, read by the event handler for the same object. */
-  const uploadLimits = new WeakMap<object, number>();
+  const { token, share, log } = deps;
+  const canShare = share !== undefined;
 
   const bot = createBot({
-    token: config.discordToken,
+    token,
     // Slash commands arrive without any intents.
     desiredProperties: createDesiredPropertiesObject({
       interaction: { id: true, type: true, token: true, data: true },
       user: { username: true },
     }),
-    transformers: {
-      customizers: {
-        interaction: (_bot, payload, interaction) => {
-          const limit = attachmentSizeLimit(payload.interaction);
-          if (limit !== undefined) uploadLimits.set(interaction, limit);
-          return interaction;
-        },
-      },
-    },
     loggerFactory: (name) => ({
       debug: () => {},
       info: (...args: unknown[]) => log.info(`[discordeno ${name}] ${formatArgs(args)}`),
@@ -392,8 +340,8 @@ export const createDiscordBot = (deps: BotDeps): DiscordBot => {
   bot.events.ready = async ({ user }) => {
     try {
       // Upserting replaces the whole global set, which also retires old commands.
-      await bot.helpers.upsertGlobalApplicationCommands(commands);
-      log.info(`Ready as ${user.username}; /dl offers ${modesFor(share !== undefined).join(', ')}`);
+      await bot.helpers.upsertGlobalApplicationCommands(commandsFor(canShare));
+      log.info(`Ready as ${user.username}; /dl offers ${modesFor(canShare).join(', ')}`);
     } catch (error) {
       log.error('Could not register slash commands', error);
     }
@@ -403,13 +351,12 @@ export const createDiscordBot = (deps: BotDeps): DiscordBot => {
     const { data } = interaction;
     if (interaction.type !== InteractionTypes.ApplicationCommand) return;
     if (data?.name !== COMMAND_NAME) return;
-    const responder: Responder = {
+    await answerDl(deps, {
       defer: () => interaction.defer(),
       edit: (reply) => interaction.edit(reply),
       respondPrivately: (reply) => interaction.respond(reply, { isPrivate: true }),
-    };
-    await answerDl(deps, responder, data, uploadLimits.get(interaction));
+    }, data);
   };
 
-  return { start: () => bot.start() };
+  return { start: () => startRetrying(() => bot.start(), log) };
 };

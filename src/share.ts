@@ -1,44 +1,56 @@
-/** Publishing videos to storage: probe once, download once, upload once. */
+/** Publishing videos to the store: probe once, download once, upload once. */
 
+import { HOUR, megabytes, SECOND } from './format.ts';
 import { createMemo } from './memo.ts';
 import { withTempDir } from './process.ts';
-import type { Logger, Media, Share, Storage, VideoInfo } from './types.ts';
+import type { Encoding, Logger, Media, Share, Store, VideoInfo } from './types.ts';
 
 export type ShareDeps = Readonly<{
   media: Media;
-  storage: Storage;
+  /** What `media.video` produces. Part of every object's key. */
+  encoding: Encoding;
+  store: Store;
   log: Logger;
 }>;
-
-const SECOND = 1000;
-const HOUR = 3600 * SECOND;
 
 /** Keeps a key to characters that need no escaping in a URL path or an S3 key. */
 const safe = (text: string): string => text.replace(/[^A-Za-z0-9_-]/g, '_');
 
-/** Pure. The storage key of a video: `<extractor>-<id>.mp4`, e.g. `youtube-dQw4w9WgXcQ.mp4`. */
-export const objectKey = (info: VideoInfo): string =>
-  `${safe(info.extractor.toLowerCase())}-${safe(info.id)}.mp4`;
+/**
+ * Pure. The key a video is stored under: `<extractor>-<id>-<codec>-<quality>.mp4`, e.g.
+ * `youtube-dQw4w9WgXcQ-h265-low.mp4`. The encoding is in the name so a change of codec or
+ * tier makes new objects instead of serving the ones made before it.
+ */
+export const objectKey = (info: VideoInfo, { codec, quality }: Encoding): string =>
+  `${safe(info.extractor.toLowerCase())}-${safe(info.id)}-${codec}-${quality}.mp4`;
 
-const megabytes = (bytes: number): string => `${(bytes / 1_000_000).toFixed(1)} MB`;
+/**
+ * What goes wrong with the store is the owner's to read in the log. The original names the
+ * account and the bucket, so everyone else is told only this.
+ */
+const stored = <T>(work: Promise<T>): Promise<T> =>
+  work.catch((cause) => {
+    throw new Error('Storage is unavailable', { cause });
+  });
 
 export const createShare = (deps: ShareDeps): Share => {
-  const { media, storage, log } = deps;
+  const { media, encoding, store, log } = deps;
 
-  // A failure is remembered briefly so an auto-refreshing page cannot restart it every few seconds.
+  // A failure is remembered briefly, so a refreshed page or a repeated command cannot restart
+  // a failing download every few seconds.
   const probes = createMemo<VideoInfo>({ ttlMs: HOUR, errorTtlMs: 30 * SECOND });
   const publishes = createMemo<string>({ ttlMs: HOUR, errorTtlMs: 60 * SECOND });
 
   const upload = async (info: VideoInfo, key: string): Promise<string> => {
-    if (await storage.has(key)) return storage.url(key);
+    if (await stored(store.has(key))) return store.url(key);
 
     const bytes = await withTempDir(async (dir) => {
       const file = await media.video(info.url, dir);
-      await storage.put(key, file);
+      await stored(store.put(key, file));
       return file.bytes;
     });
     log.info(`published ${key} (${megabytes(bytes)}) from ${info.url}`);
-    return storage.url(key);
+    return store.url(key);
   };
 
   const publishOnce = async (info: VideoInfo, key: string): Promise<string> => {
@@ -53,12 +65,12 @@ export const createShare = (deps: ShareDeps): Share => {
 
   return {
     probe: (url) => probes(url, () => media.probe(url)),
-    videoUrl: (info) => storage.url(objectKey(info)),
+    videoUrl: (info) => store.url(objectKey(info, encoding)),
     // The memo's promise is returned as is: it always has a handler attached, so a failure
     // after every waiter has gone cannot become an unhandled rejection. Wrapping it in another
     // async function would create a new promise without one.
     publish: (info) => {
-      const key = objectKey(info);
+      const key = objectKey(info, encoding);
       return publishes(key, () => publishOnce(info, key));
     },
   };

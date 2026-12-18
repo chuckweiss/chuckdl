@@ -24,6 +24,7 @@ const REFUSED_URLS: readonly string[] = [
   'javascript:alert(1)',
   'ytsearch:cats',
   'C:\\Users\\someone\\video.mp4',
+  'http://localhost:8787/video',
 ];
 
 Deno.test('selectionArgs asks for the codec and passes cookies only when configured', () => {
@@ -87,8 +88,21 @@ Deno.test('urls that are not http(s) are refused before any arguments exist', ()
     assertThrows(() => probeArgs(url, H265), Error, 'Not an http(s) URL', url);
     assertThrows(() => downloadArgs(url, 'dir', H265), Error, 'Not an http(s) URL', url);
   }
-  for (const url of ['http://example.com/v', 'https://example.com/v?x=--exec', 'HTTPS://X.COM/a']) {
+  for (const url of ['http://example.com/v', 'https://example.com/v?x=--exec']) {
     assertEquals(probeArgs(url, H265).slice(-2), ['--', url]);
+  }
+});
+
+Deno.test('yt-dlp is handed the normalised url, without line breaks or a fragment', () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ['HTTPS://X.COM/a', 'https://x.com/a'],
+    ['https://x.com/a\nb', 'https://x.com/ab'],
+    // yt-dlp reads instructions of its own out of the fragment.
+    ['https://x.com/a#__youtubedl_smuggle=%7B%7D', 'https://x.com/a'],
+  ];
+  for (const [url, expected] of cases) {
+    assertEquals(probeArgs(url, H265).slice(-2), ['--', expected]);
+    assertEquals(downloadArgs(url, 'dir', H265).slice(-2), ['--', expected]);
   }
 });
 
@@ -114,7 +128,6 @@ Deno.test('parseVideoInfo narrows yt-dlp JSON to the fields we use', () => {
         thumbnail: 'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg',
         width: 320,
         height: 240,
-        durationSeconds: 19,
       },
     ],
     [
@@ -136,12 +149,11 @@ Deno.test('parseVideoInfo narrows yt-dlp JSON to the fields we use', () => {
       { url: URL_OK, extractor: 'vimeo', id: '9', title: '9' },
     ],
     [
-      'fractional durations survive',
+      'portrait, with a title that is not ASCII',
       {
         extractor: 'reddit',
         id: 'abc',
         title: 'clip 🎉',
-        duration: 12.5,
         width: 720,
         height: 1280,
       },
@@ -152,7 +164,6 @@ Deno.test('parseVideoInfo narrows yt-dlp JSON to the fields we use', () => {
         title: 'clip 🎉',
         width: 720,
         height: 1280,
-        durationSeconds: 12.5,
       },
     ],
   ];

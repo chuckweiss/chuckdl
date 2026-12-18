@@ -1,4 +1,4 @@
-import { assertEquals, assertMatch, assertStringIncludes } from '@std/assert';
+import { assert, assertEquals, assertMatch, assertStringIncludes } from '@std/assert';
 import { join } from '@std/path';
 import { withTempDir } from './process.ts';
 import { createLogger, describeCause, formatLine, ROTATE_BYTES } from './log.ts';
@@ -57,7 +57,7 @@ Deno.test('lines are appended to the file', () =>
     assertEquals(lines[4], 'Error: boom');
   }));
 
-Deno.test('an oversized file is rotated to .1 at creation, replacing the old .1', () =>
+Deno.test('a file already oversized is rotated to .1 before the first line, replacing the old .1', () =>
   withTempDir(async (dir) => {
     const file = join(dir, 'bot.log');
     await Deno.writeTextFile(`${file}.1`, 'ancient');
@@ -87,6 +87,37 @@ Deno.test('a file that cannot be written does not throw', () =>
     return Promise.resolve();
   }));
 
-Deno.test('no file means console only', () => {
-  quietly(() => createLogger().info('console'));
-});
+Deno.test('the file is rotated in the middle of a run once it passes the limit', () =>
+  withTempDir(async (dir) => {
+    const file = join(dir, 'bot.log');
+    const filler = 'x'.repeat(1024 * 1024);
+    quietly(() => {
+      const log = createLogger(file);
+      // Five lines of a megabyte and a timestamp each: just past the limit. Then two more.
+      for (let i = 0; i < 5; i++) log.info(filler);
+      log.info('after the limit');
+      log.info('and one more');
+    });
+    const rotated = (await Deno.stat(`${file}.1`)).size;
+    assert(rotated > ROTATE_BYTES, `${rotated}`);
+    const lines = (await Deno.readTextFile(file)).trimEnd().split('\n');
+    assertEquals(lines.length, 2);
+    assertStringIncludes(lines[0] ?? '', 'after the limit');
+    assertStringIncludes(lines[1] ?? '', 'and one more');
+  }));
+
+Deno.test('a rotation that fails does not stop the lines', () =>
+  withTempDir(async (dir) => {
+    const file = join(dir, 'bot.log');
+    await Deno.writeFile(file, new Uint8Array(ROTATE_BYTES + 1));
+    // A directory with something in it cannot be replaced by the rename.
+    await Deno.mkdir(join(`${file}.1`, 'in the way'), { recursive: true });
+    quietly(() => {
+      const log = createLogger(file);
+      log.info('still written');
+      log.info('and again');
+    });
+    const text = await Deno.readTextFile(file);
+    assertStringIncludes(text, 'still written');
+    assertStringIncludes(text, 'and again');
+  }));

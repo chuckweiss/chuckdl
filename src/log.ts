@@ -1,10 +1,10 @@
-/** Timestamped log lines on the console and, under the scheduled task, in a file. */
+/** Timestamped log lines, on the console and appended to a file. */
 
 import type { Logger } from './types.ts';
 
 export type Level = 'info' | 'warn' | 'error';
 
-/** A log file over this size at startup is moved aside to `<file>.1`. */
+/** Once the log file passes this size it is moved aside to `<file>.1`. */
 export const ROTATE_BYTES = 5 * 1024 * 1024;
 
 /** Causes nest (a RetryError wraps the last attempt's error); a loop must not hang the logger. */
@@ -22,21 +22,13 @@ export const describeCause = (cause: unknown, depth = 0): string => {
   return `${own}\nCaused by: ${describeCause(cause.cause, depth + 1)}`;
 };
 
-const ignoreNotFound = (action: () => void): void => {
+const ignoreNotFound = <T>(action: () => T): T | undefined => {
   try {
-    action();
+    return action();
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
+    return undefined;
   }
-};
-
-/** Moves an oversized `file` to `<file>.1`, replacing any older one. A missing file is fine. */
-const rotate = (file: string): void => {
-  let size = 0;
-  ignoreNotFound(() => size = Deno.statSync(file).size);
-  if (size <= ROTATE_BYTES) return;
-  ignoreNotFound(() => Deno.removeSync(`${file}.1`));
-  Deno.renameSync(file, `${file}.1`);
 };
 
 const CONSOLE: Readonly<Record<Level, (line: string) => void>> = {
@@ -46,24 +38,49 @@ const CONSOLE: Readonly<Record<Level, (line: string) => void>> = {
 };
 
 /**
- * Lines go to the console and, when `file` is given, are appended to it. Writes are
- * synchronous so lines keep their order and nothing is lost when the process exits.
- * A failed write never throws; it is reported on the console the first time, and every
- * later line still tries the file again in case the problem was passing.
+ * Lines go to the console and are appended to `file`. Writes are synchronous so lines keep
+ * their order and nothing is lost when the process exits.
+ *
+ * The file is rotated whenever it has passed `ROTATE_BYTES`, at startup or in the middle of
+ * a run: the bot stays up for weeks, and an outage alone can fill megabytes with reconnects.
+ *
+ * A failed write or rotation never throws. It is reported on the console the first time,
+ * and every later line still tries the file again in case the problem was passing.
  */
-export const createLogger = (file?: string): Logger => {
+export const createLogger = (file: string): Logger => {
+  const encoder = new TextEncoder();
+  /** Bytes in `file`, counted here instead of asked of the disk for every line. */
+  let size: number | undefined;
   let failureReported = false;
 
-  const append = (line: string): void => {
-    if (file === undefined) return;
+  /** On the console only, and only once: the file is the thing that is broken. */
+  const complain = (problem: string, error: unknown): void => {
+    if (failureReported) return;
+    failureReported = true;
+    console.error(formatLine(new Date(), 'error', `${problem} ${file}\n${describeCause(error)}`));
+  };
+
+  const rotate = (): void => {
+    // Counted from zero whether or not it works: a rotation that fails (the file is open in
+    // another program) is tried again after another `ROTATE_BYTES`, not on every line.
+    size = 0;
     try {
-      Deno.writeTextFileSync(file, `${line}\n`, { append: true });
+      ignoreNotFound(() => Deno.removeSync(`${file}.1`));
+      Deno.renameSync(file, `${file}.1`);
     } catch (error) {
-      if (failureReported) return;
-      failureReported = true;
-      console.error(
-        formatLine(new Date(), 'error', `Cannot write log file ${file}\n${describeCause(error)}`),
-      );
+      complain('Cannot rotate log file', error);
+    }
+  };
+
+  const append = (line: string): void => {
+    try {
+      size ??= ignoreNotFound(() => Deno.statSync(file).size) ?? 0;
+      if (size > ROTATE_BYTES) rotate();
+      const bytes = encoder.encode(`${line}\n`);
+      Deno.writeFileSync(file, bytes, { append: true });
+      size += bytes.byteLength;
+    } catch (error) {
+      complain('Cannot write log file', error);
     }
   };
 
@@ -72,14 +89,6 @@ export const createLogger = (file?: string): Logger => {
     CONSOLE[level](line);
     append(line);
   };
-
-  if (file !== undefined) {
-    try {
-      rotate(file);
-    } catch (error) {
-      write('warn', `Cannot rotate log file ${file}\n${describeCause(error)}`);
-    }
-  }
 
   return {
     info: (message) => write('info', message),

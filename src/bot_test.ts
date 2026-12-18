@@ -1,26 +1,23 @@
-import { assert, assertEquals, assertStringIncludes } from '@std/assert';
-import { RetryError } from '@std/async';
+import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { join } from '@std/path';
 import type { InteractionCallbackData } from 'discordeno';
 import {
   answerDl,
-  attachmentSizeLimit,
   type BotDeps,
   type CommandData,
   commandsFor,
-  errorMessage,
   escapeMarkdown,
   failureReply,
-  formatMegabytes,
   isTooLarge,
   isTransient,
   linkReply,
   MESSAGE_LIMIT,
   parseRequest,
   type Responder,
+  startRetrying,
+  tooLargeReply,
   truncate,
 } from './bot.ts';
-const MEGABYTE = 1024 * 1024;
 import type { Logger, Media, Share, VideoInfo } from './types.ts';
 
 const dl = (url?: string, as?: string): CommandData => ({
@@ -68,6 +65,11 @@ Deno.test('parseRequest', async (t) => {
       ok: true,
       request: { url: 'https://x.com/a', mode: 'file' },
     }],
+    // One spelling goes downstream: no line breaks for the log, no fragment for yt-dlp.
+    ['normalised', dl('HTTPS://X.com/a\nb?q=1#frag'), true, {
+      ok: true,
+      request: { url: 'https://x.com/ab?q=1', mode: 'link' },
+    }],
   ];
   for (const [name, data, canShare, expected] of cases) {
     await t.step(name, () => assertEquals(parseRequest(data, canShare), expected));
@@ -78,6 +80,7 @@ Deno.test('parseRequest', async (t) => {
     ['not a url', dl('cat videos'), true, 'not a web link'],
     ['other scheme', dl('ftp://x.com/a'), true, 'not a web link'],
     ['javascript', dl('javascript:alert(1)'), true, 'not a web link'],
+    ['a machine on this network', dl('http://localhost:8787/a'), true, 'not a web link'],
     ['link without sharing', dl('https://x.com/a', 'link'), false, 'Link sharing is not set up'],
     ['unknown mode', dl('https://x.com/a', 'mp3'), true, 'Unknown option'],
   ];
@@ -129,26 +132,16 @@ Deno.test('linkReply: long titles fit in one message without a dangling escape',
   }
 });
 
-Deno.test('errorMessage: plain, with a REST cause, retried', () => {
-  assertEquals(errorMessage(new Error('nope')), 'nope');
-  assertEquals(errorMessage('string'), 'string');
-  const rest = new Error('Failed to send request to discord.', {
-    cause: { ok: false, status: 413, body: 'too big' },
-  });
-  assertEquals(
-    errorMessage(rest),
-    'Failed to send request to discord.\n{"ok":false,"status":413,"body":"too big"}',
-  );
-  assertEquals(errorMessage(new RetryError(new Error('inner'), 4)), 'inner');
-});
-
-Deno.test('isTransient: retry network and 5xx, not 4xx', () => {
+Deno.test('isTransient: retry 5xx and no answer at all, nothing else', () => {
   const rest = (status: number) => new Error('x', { cause: { status } });
   assertEquals(isTransient(rest(413)), false);
   assertEquals(isTransient(rest(400)), false);
+  assertEquals(isTransient(rest(401)), false);
   assertEquals(isTransient(rest(502)), true);
+  // What discordeno reports when the request never got an answer.
   assertEquals(isTransient(rest(999)), true);
-  assertEquals(isTransient(new TypeError('network')), true);
+  // Not a request at all: trying again would only fail the same way.
+  assertEquals(isTransient(new TypeError('a bug of our own')), false);
 });
 
 Deno.test('failureReply: url, code block, within the limit', () => {
@@ -163,16 +156,28 @@ Deno.test('failureReply: url, code block, within the limit', () => {
   assertEquals(fenced.split('```').length, 3);
 });
 
-Deno.test('formatMegabytes', () => {
-  assertEquals(formatMegabytes(10 * MEGABYTE), '10 MB');
-  assertEquals(formatMegabytes(23.44 * MEGABYTE), '23.4 MB');
+Deno.test('failureReply: the cause chain is never shown', () => {
+  const circular: Record<string, unknown> = { id: 1n };
+  circular.self = circular;
+  const causes: readonly unknown[] = [
+    new Error('error sending request for url (https://acct.r2.cloudflarestorage.com/bucket/k)'),
+    { ok: false, status: 400, body: '{"message": "Invalid Form Body"}' },
+    circular,
+  ];
+  for (const cause of causes) {
+    assertEquals(
+      failureReply('https://x.com/a', new Error('Storage is unavailable', { cause })),
+      'Failed to download https://x.com/a\n```\nStorage is unavailable\n```',
+    );
+  }
 });
 
-Deno.test('attachmentSizeLimit reads the raw interaction payload', () => {
-  assertEquals(attachmentSizeLimit({ attachment_size_limit: 26214400 }), 26214400);
-  assertEquals(attachmentSizeLimit({ attachment_size_limit: '1' }), undefined);
-  assertEquals(attachmentSizeLimit({ attachment_size_limit: 0 }), undefined);
-  assertEquals(attachmentSizeLimit({}), undefined);
+Deno.test('tooLargeReply suggests the link mode only when there is one', () => {
+  assertEquals(
+    tooLargeReply(true),
+    'That video is too big for Discord to accept as a file here. Try `as: Link that plays inline` instead.',
+  );
+  assertEquals(tooLargeReply(false), 'That video is too big for Discord to accept as a file here.');
 });
 
 // The whole /dl flow against fakes.
@@ -225,11 +230,7 @@ const fakeShare: Share = {
 };
 
 const deps = (recorded: Recorded, media: Media, share?: Share): BotDeps => ({
-  config: {
-    discordToken: 'unused',
-    media: { codec: 'h265', quality: 'low' },
-    logFile: 'unused',
-  },
+  token: 'unused',
   media,
   share,
   log: fakeLog(recorded),
@@ -257,23 +258,6 @@ Deno.test('answerDl: file mode attaches the downloaded file', async () => {
   const [file] = recorded.edits[0]?.files ?? [];
   assertEquals(file?.name, 'x-a.mp4');
   assertEquals(file?.blob.size, 5);
-});
-
-Deno.test("answerDl: a file over Discord's known limit is not uploaded", async () => {
-  const recorded = fresh();
-  const media = fakeMedia(3 * MEGABYTE);
-  await answerDl(
-    deps(recorded, media, fakeShare),
-    fakeResponder(recorded),
-    dl('https://x.com/a', 'file'),
-    MEGABYTE,
-  );
-  const content = recorded.edits[0]?.content ?? '';
-  assertStringIncludes(content, 'Failed to download https://x.com/a');
-  assertStringIncludes(content, "The file is 3 MB, over Discord's 1 MB upload limit here.");
-  assertStringIncludes(content, 'as: Link that plays inline');
-  assertEquals(recorded.edits[0]?.files, undefined);
-  assertEquals(recorded.errors.length, 1);
 });
 
 Deno.test('answerDl: a failure is reported once and logged once', async () => {
@@ -327,11 +311,27 @@ Deno.test('answerDl: an upload Discord refuses for size is not retried', async (
       dl('https://x.com/a', 'file'),
     );
     assertEquals(recorded.calls, ['defer', 'edit', 'edit']);
-    const content = recorded.edits[1]?.content ?? '';
-    assertStringIncludes(content, 'The file is 0 MB, too big for Discord to accept here.');
-    assertStringIncludes(content, 'as: Link that plays inline');
+    // A plain sentence: nothing failed to download, and Discord's raw answer is not the user's business.
+    assertEquals(recorded.edits[1]?.content, tooLargeReply(true));
     assertEquals(recorded.errors.length, 1);
   }
+});
+
+Deno.test('answerDl: a failed upload is reported by its own message, without the cause', async () => {
+  const recorded = fresh();
+  const cause = { ok: false, status: 400, body: '{"message": "Invalid Form Body"}' };
+  const refuse = (data: InteractionCallbackData) =>
+    data.files ? new Error('Failed to send request to discord.', { cause }) : undefined;
+  await answerDl(
+    deps(recorded, fakeMedia(5)),
+    fakeResponder(recorded, refuse),
+    dl('https://x.com/a'),
+  );
+  assertEquals(recorded.calls, ['defer', 'edit', 'edit']);
+  assertEquals(
+    recorded.edits[1]?.content,
+    'Failed to download https://x.com/a\n```\nFailed to send request to discord.\n```',
+  );
 });
 
 Deno.test('isTooLarge', () => {
@@ -340,4 +340,42 @@ Deno.test('isTooLarge', () => {
   assertEquals(isTooLarge(rest({ status: 400, body: '{"code":40005}' })), true);
   assertEquals(isTooLarge(rest({ status: 400, body: '{"code":50035}' })), false);
   assertEquals(isTooLarge(new Error('plain')), false);
+});
+
+const QUICK = { maxAttempts: 4, minTimeout: 1, maxTimeout: 1, jitter: 0, isRetriable: isTransient };
+
+Deno.test('startRetrying: keeps trying while Discord cannot be reached', async () => {
+  const recorded = fresh();
+  const warnings: string[] = [];
+  const log: Logger = { ...fakeLog(recorded), warn: (message) => void warnings.push(message) };
+  let attempts = 0;
+  const start = () => {
+    attempts++;
+    return attempts < 3
+      ? Promise.reject(new Error('Failed to send request to discord.', { cause: { status: 999 } }))
+      : Promise.resolve();
+  };
+
+  await startRetrying(start, log, QUICK);
+  assertEquals(attempts, 3);
+  assertEquals(warnings, [
+    'Could not reach Discord: Failed to send request to discord.',
+    'Could not reach Discord: Failed to send request to discord.',
+  ]);
+});
+
+Deno.test('startRetrying: a refusal is final at once, and giving up rejects with the last error', async () => {
+  const log = fakeLog(fresh());
+  let attempts = 0;
+  const failing = (status: number) => () => {
+    attempts++;
+    return Promise.reject(new Error(`status ${status}`, { cause: { status } }));
+  };
+
+  await assertRejects(() => startRetrying(failing(401), log, QUICK), Error, 'status 401');
+  assertEquals(attempts, 1);
+
+  attempts = 0;
+  await assertRejects(() => startRetrying(failing(503), log, QUICK), Error, 'status 503');
+  assertEquals(attempts, 4);
 });

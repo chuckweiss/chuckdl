@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertFalse, assertStringIncludes } from '@std/assert';
-import { createHandler, isCrawler, parseSource } from './http.ts';
+import { createPageHandler, isCrawler, parseSource } from './http.ts';
 import type { Logger, Share, VideoInfo } from './types.ts';
 
 const KEY = 's3cret';
@@ -27,6 +27,8 @@ Deno.test('parseSource', async (t) => {
     [`/${KEY}/https://example.com/a?__=1&x_=2`, 'https://example.com/a?__=1&x_=2'],
     [`/${KEY}/https://example.com/a?q=a%20b+c`, 'https://example.com/a?q=a%20b+c'],
     [`/${KEY}/https://example.com/a%20b`, 'https://example.com/a%20b'],
+    // A fragment is never part of the source, pasted encoded or not.
+    [`/${KEY}/https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%23frag?_=3`, 'https://example.com/a?x=1'],
     // Wrong or missing key.
     ['/wrong/https://www.youtube.com/watch?v=abc', undefined],
     [`/${KEY}x/https://youtu.be/abc`, undefined],
@@ -121,7 +123,13 @@ const WAIT = 30;
 
 const handle = async (share: Share, req: Request) => {
   const { log, lines } = recordingLog();
-  const handler = createHandler({ share, key: KEY, log, crawlerWaitMs: WAIT, browserWaitMs: WAIT });
+  const handler = createPageHandler({
+    share,
+    key: KEY,
+    log,
+    crawlerWaitMs: WAIT,
+    browserWaitMs: WAIT,
+  });
   const response = await handler(req);
   const body = await response.text();
   return { response, body, lines };
@@ -252,7 +260,12 @@ Deno.test('handler: probe time counts against the deadline', async () => {
     videoUrl: () => VIDEO_URL,
     publish: () => never(),
   };
-  const handler = createHandler({ share, key: KEY, log: recordingLog().log, browserWaitMs: wait });
+  const handler = createPageHandler({
+    share,
+    key: KEY,
+    log: recordingLog().log,
+    browserWaitMs: wait,
+  });
 
   const started = performance.now();
   const response = await handler(request(BROWSER_UA));
@@ -262,6 +275,24 @@ Deno.test('handler: probe time counts against the deadline', async () => {
   assertEquals(response.status, 503);
   // Restarting the wait after the probe would take about 500 ms.
   assert(elapsed < 450, `took ${elapsed} ms`);
+});
+
+Deno.test('handler: the error page shows the error itself, never what caused it', async () => {
+  const share: Share = {
+    probe: () => Promise.resolve(info),
+    videoUrl: () => VIDEO_URL,
+    publish: () =>
+      Promise.reject(
+        new Error('Storage is unavailable', {
+          cause: new Error('error sending request for url (https://acct.r2.example/bucket/k)'),
+        }),
+      ),
+  };
+  const { response, body, lines } = await handle(share, request(BROWSER_UA));
+  assertEquals(response.status, 502);
+  assertStringIncludes(body, 'Could not get this video. Storage is unavailable');
+  assertFalse(body.includes('acct'));
+  assertFalse(lines.join('\n').includes('acct'));
 });
 
 Deno.test('handler: an unexpected error is a logged 500, never a throw', async () => {
