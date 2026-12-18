@@ -40,9 +40,45 @@ const assertSigned = (request: Request) => {
   assertEquals(request.headers.get('x-amz-content-sha256'), 'UNSIGNED-PAYLOAD');
 };
 
-Deno.test('r2: url is the public origin plus the key', () => {
+Deno.test('r2: url is the public origin plus the key, its slashes kept', () => {
   const store = createR2Store(config, recordingFetch(() => new Response()).fetch);
-  assertEquals(store.url('youtube-abc.mp4'), 'https://v.example.com/youtube-abc.mp4');
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ['youtube-abc.mp4', 'https://v.example.com/youtube-abc.mp4'],
+    ['video/youtube-abc', 'https://v.example.com/video/youtube-abc'],
+    ['video/youtube-abc.jpg', 'https://v.example.com/video/youtube-abc.jpg'],
+    ['video/a b?#%.mp4', 'https://v.example.com/video/a%20b%3F%23%25.mp4'],
+  ];
+  for (const [key, expected] of cases) assertEquals(store.url(key), expected);
+});
+
+Deno.test('r2: a key with a folder reaches the bucket with its slash', async () => {
+  const { fetch, requests } = recordingFetch(() => new Response(null, { status: 200 }));
+  const store = createR2Store(config, fetch);
+
+  await store.has('video/youtube-abc');
+  await store.put('video/youtube-abc', { text: 'x', contentType: 'text/html; charset=utf-8' });
+  assertEquals(requests.map(({ method, url }) => `${method} ${url}`), [
+    'HEAD https://acct.r2.cloudflarestorage.com/videos/video/youtube-abc',
+    'PUT https://acct.r2.cloudflarestorage.com/videos/video/youtube-abc',
+  ]);
+});
+
+Deno.test('r2: put stores text as the type it is given', async () => {
+  const { fetch, requests } = recordingFetch(() => new Response(null, { status: 200 }));
+  const page = '<!doctype html><title>caf\u00e9</title>';
+
+  await createR2Store(config, fetch).put('video/youtube-abc', {
+    text: page,
+    contentType: 'text/html; charset=utf-8',
+  });
+
+  const [request] = requests;
+  assert(request);
+  assertEquals(request.headers.get('content-type'), 'text/html; charset=utf-8');
+  // Bytes, not characters: the accent takes two.
+  assertEquals(request.headers.get('content-length'), String(page.length + 1));
+  assertSigned(request);
+  assertEquals(await request.text(), page);
 });
 
 Deno.test('r2: has sends a signed HEAD to the bucket endpoint', async () => {
@@ -88,7 +124,7 @@ Deno.test('r2: put sends a signed PUT with the file, its type and its length', a
   const store = createR2Store(config, fetch);
 
   await withFile(bytes, async (path) => {
-    await store.put('youtube-abc.mp4', { path, bytes: bytes.byteLength });
+    await store.put('youtube-abc.mp4', { path, contentType: 'video/mp4' });
   });
 
   const [request] = requests;
@@ -106,7 +142,7 @@ Deno.test('r2: put throws with the status and body on failure', async () => {
   const store = createR2Store(config, fetch);
   await withFile(new Uint8Array(4), async (path) => {
     await assertRejects(
-      () => store.put('k.mp4', { path, bytes: 4 }),
+      () => store.put('k.mp4', { path, contentType: 'video/mp4' }),
       Error,
       'R2 PUT k.mp4 failed with 503: <Error>SlowDown</Error>',
     );
@@ -131,7 +167,7 @@ Deno.test('r2: a request that never answers ends at its deadline', async () => {
   assert(head.cause instanceof DOMException);
   await withFile(new Uint8Array(4), async (path) => {
     await assertRejects(
-      () => store.put('k.mp4', { path, bytes: 4 }),
+      () => store.put('k.mp4', { path, contentType: 'video/mp4' }),
       Error,
       'R2 PUT k.mp4 timed out after 0.04 s',
     );
@@ -165,7 +201,7 @@ Deno.test('r2: put goes out on the wire with Content-Length, not chunked', async
   try {
     const bytes = new Uint8Array(256 * 1024).fill(7);
     await withFile(bytes, async (path) => {
-      await createR2Store(config, toLoopback).put('k.mp4', { path, bytes: bytes.byteLength });
+      await createR2Store(config, toLoopback).put('k.mp4', { path, contentType: 'video/mp4' });
     });
   } finally {
     await server.shutdown();

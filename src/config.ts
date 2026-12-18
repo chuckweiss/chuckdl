@@ -1,6 +1,6 @@
 /** Validated configuration, read from an environment record. */
 
-import type { Codec, Config, PagesConfig, ShareConfig } from './types.ts';
+import type { Codec, Config, ShareConfig } from './types.ts';
 
 export type Env = Readonly<Record<string, string | undefined>>;
 
@@ -18,7 +18,6 @@ const SHARE_VARIABLES = [
 const DEFAULTS = {
   codec: 'h265',
   logFile: 'chuckdl.log',
-  port: 8787,
 } as const;
 
 /** Problems found so far. Parsers append to it and fall back, so one pass finds them all. */
@@ -39,15 +38,6 @@ const parseCodec = (env: Env, problems: Problems): Codec => {
   return DEFAULTS.codec;
 };
 
-const parsePort = (env: Env, problems: Problems): number => {
-  const text = read(env, 'PORT');
-  if (text === undefined) return DEFAULTS.port;
-  const value = /^\d+$/.test(text) ? Number(text) : 0;
-  if (value >= 1 && value <= 65535) return value;
-  problems.push(`PORT must be a whole number from 1 to 65535, got "${text}"`);
-  return DEFAULTS.port;
-};
-
 /** Any https origin (a custom domain or an `r2.dev` URL), kept without a trailing slash. */
 const parseVideoOrigin = (text: string, problems: Problems): string | undefined => {
   const url = URL.parse(text);
@@ -60,27 +50,10 @@ const parseVideoOrigin = (text: string, problems: Problems): string | undefined 
   return undefined;
 };
 
-/** The key is the first path segment of every page URL, so it must survive routing untouched. */
-const parsePages = (env: Env, problems: Problems): PagesConfig | undefined => {
-  const key = read(env, 'LINK_KEY');
-  if (key === undefined) return undefined;
-  const port = parsePort(env, problems);
-  if (/^[A-Za-z0-9_-]+$/.test(key)) return { key, port };
-  problems.push(`LINK_KEY may only contain letters, digits, '-' and '_'`);
-  return undefined;
-};
-
 /** Undefined when sharing is off, or when it is half set up (which is then a problem). */
 const parseShare = (env: Env, problems: Problems): ShareConfig | undefined => {
   const missing = SHARE_VARIABLES.filter((name) => read(env, name) === undefined);
-  const pages = parsePages(env, problems);
-
-  if (missing.length === SHARE_VARIABLES.length) {
-    if (read(env, 'LINK_KEY') !== undefined) {
-      problems.push(`LINK_KEY needs link sharing; also set ${SHARE_VARIABLES.join(', ')}`);
-    }
-    return undefined;
-  }
+  if (missing.length === SHARE_VARIABLES.length) return undefined;
   if (missing.length > 0) {
     problems.push(
       `Link sharing needs all of ${SHARE_VARIABLES.join(', ')}; missing ${missing.join(', ')}`,
@@ -99,8 +72,7 @@ const parseShare = (env: Env, problems: Problems): ShareConfig | undefined => {
     secretAccessKey === undefined || bucket === undefined
   ) return undefined;
 
-  const r2 = { accountId, accessKeyId, secretAccessKey, bucket };
-  return pages === undefined ? { videoOrigin, r2 } : { videoOrigin, r2, pages };
+  return { videoOrigin, r2: { accountId, accessKeyId, secretAccessKey, bucket } };
 };
 
 /**

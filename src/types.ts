@@ -18,10 +18,8 @@ export type VideoInfo = Readonly<{
   /** The extractor's own id for the video. */
   id: string;
   title: string;
-  thumbnail?: string;
-  /** Dimensions of the format yt-dlp would download. */
-  width?: number;
-  height?: number;
+  /** Absent when the site does not say. Sizes are worked out from it. */
+  durationSeconds?: number;
 }>;
 
 /** A finished file on local disk. */
@@ -29,6 +27,16 @@ export type MediaFile = Readonly<{
   path: string;
   bytes: number;
 }>;
+
+/** A finished video, with what a page that shows it has to declare. */
+export type VideoFile =
+  & MediaFile
+  & Readonly<{
+    /** As displayed, i.e. after any rotation the file asks for. */
+    width: number;
+    height: number;
+    durationSeconds: number;
+  }>;
 
 /** Tunables for the download and encode pipeline. */
 export type MediaOptions = Readonly<{
@@ -41,38 +49,48 @@ export type MediaOptions = Readonly<{
   cookiesFromBrowser?: string;
 }>;
 
-/** The download and encode pipeline: yt-dlp and ffmpeg behind three functions. */
+/** The download and encode pipeline: yt-dlp and ffmpeg behind a few functions. */
 export type Media = Readonly<{
   /** Metadata only. Downloads nothing. */
   probe: (url: string) => Promise<VideoInfo>;
   /**
-   * Downloads `url` into `dir` as a faststart mp4 of H.264 or H.265: the site's own
-   * when it has one, otherwise encoded at 720p at most.
+   * Downloads the video into `dir` as a faststart mp4 of H.264 or H.265 that Discord will
+   * play: the site's own rendition when one is small enough, otherwise an encode sized to fit.
    */
-  video: (url: string, dir: string) => Promise<MediaFile>;
+  video: (info: VideoInfo, dir: string) => Promise<VideoFile>;
+  /** One frame of `video` as a JPEG in `dir`, for a link preview. */
+  poster: (video: VideoFile, dir: string) => Promise<MediaFile>;
   /** Downloads `url` into `dir` as a silent, looping animation. */
   gif: (url: string, dir: string) => Promise<MediaFile>;
 }>;
 
+/** Something to store: a file on disk or a piece of text, and what it is served as. */
+export type Upload =
+  & Readonly<{ contentType: string }>
+  & (Readonly<{ path: string }> | Readonly<{ text: string }>);
+
 /** Object storage whose objects are publicly readable. */
 export type Store = Readonly<{
   has: (key: string) => Promise<boolean>;
-  put: (key: string, file: MediaFile) => Promise<void>;
+  put: (key: string, upload: Upload) => Promise<void>;
   /** The public URL `key` is served from. */
   url: (key: string) => string;
 }>;
 
-/** Publishing videos to the store, with caching and de-duplication. */
+/** A video in the store. */
+export type Published = Readonly<{
+  title: string;
+  /** The page to post: Discord plays the video from it, and a browser shows it with a download link. */
+  url: string;
+}>;
+
+/** Publishing videos to the store. */
 export type Share = Readonly<{
-  /** `Media.probe`, remembered for a while. */
-  probe: (url: string) => Promise<VideoInfo>;
-  /** The public URL the video is, or will be, served from. */
-  videoUrl: (info: VideoInfo) => string;
   /**
-   * Makes sure the video is in the store and resolves to its public URL.
+   * Makes sure the video at `url`, its poster and its page are in the store.
    * Concurrent calls for the same video share one download.
    */
-  publish: (info: VideoInfo) => Promise<string>;
+  publish: (url: string) => Promise<Published>;
 }>;
 
 export type Logger = Readonly<{
@@ -89,21 +107,11 @@ export type R2Config = Readonly<{
   bucket: string;
 }>;
 
-/** The page server behind `https://<host>/<key>/<video url>` links. */
-export type PagesConfig = Readonly<{
-  /** Secret first path segment of every page URL. */
-  key: string;
-  /** Local port the Cloudflare Tunnel points at. */
-  port: number;
-}>;
-
 /** Everything link sharing needs. Absent as a whole when R2 is not set up. */
 export type ShareConfig = Readonly<{
   /** Public origin of the R2 bucket, e.g. `https://v.example.com`. */
   videoOrigin: string;
   r2: R2Config;
-  /** Present only when pasted page links are wanted on top of the bot's own replies. */
-  pages?: PagesConfig;
 }>;
 
 export type Config = Readonly<{

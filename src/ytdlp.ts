@@ -1,6 +1,7 @@
 /** yt-dlp: metadata probes, downloads and self-update. */
 
 import type { MediaOptions, VideoInfo } from './types.ts';
+import type { DownloadLimits, SizeLimit } from './budget.ts';
 import { MINUTE } from './format.ts';
 import { isRecord, parseHttpUrl, positive, text } from './narrow.ts';
 import { run } from './process.ts';
@@ -8,13 +9,15 @@ import { run } from './process.ts';
 const YT_DLP = 'yt-dlp';
 
 /**
- * What a download is for, which decides the rendition worth fetching. A GIF is scaled down
- * whatever it starts as, so it never needs more than a small one.
+ * What is being fetched, which decides the rendition worth fetching. A video is chosen to fit
+ * `limits`. A GIF is scaled down whatever it starts as, so it never needs more than a small one.
  */
-export type Purpose = 'video' | 'gif';
+export type Wanted =
+  | Readonly<{ kind: 'video'; limits: DownloadLimits }>
+  | Readonly<{ kind: 'gif' }>;
 
-/** The cap an encode applies anyway, so nothing bigger is fetched when an encode is certain. */
-const ENCODED_RESOLUTION = 720;
+/** A GIF ends up 480 high at most, so nothing above 720p is fetched for one. */
+const GIF_RESOLUTION = 720;
 
 /**
  * H.264 or H.265 as sites spell them (`avc1.64002A`, `h264`, `hev1.1.6.L93.B0`, `hvc1`, `H.265`).
@@ -26,27 +29,47 @@ const KEPT_CODEC = "[vcodec~=?'(?i)^(avc|hev|hvc|hevc|[hx][.]?26[45])']";
 /** Of known size. A format with neither a codec nor a size is not worth more than a known video. */
 const SIZED = '[height>0]';
 
-/** At most 720 on the smaller side: landscape (or unknown) by its height, portrait by its width. */
-const SMALL_LANDSCAPE = `[aspect_ratio>=?1][height<=?${ENCODED_RESOLUTION}]`;
-const SMALL_PORTRAIT = `[width<=${ENCODED_RESOLUTION}]`;
+/**
+ * Big enough to be worth keeping: 360 or more on the smaller side. For a video of two hours
+ * only 144p is small enough to keep, and at that length an encode has room for 360p, so
+ * anything smaller is passed over and the video is encoded instead.
+ */
+const WATCHABLE = '[width>=?360][height>=?360]';
 
 /**
- * yt-dlp tries these in order and takes the first that matches anything. Each comes in two
- * shapes, as yt-dlp's own default does: separate video and audio, then a single file.
+ * No bigger than `limit`, by whatever the site states: a size, an estimate of one, or a
+ * bitrate (in kbit/s, and all an HLS rendition has). A format that states none of them gets
+ * through, and its size is found out after the download.
+ */
+const fits = ({ bytes, bitrate }: SizeLimit): string =>
+  `[filesize<?${bytes}][filesize_approx<?${bytes}]` +
+  (bitrate === undefined ? '' : `[tbr<?${Math.floor(bitrate / 1000)}]`);
+
+/**
+ * Pure. The formats to take for a video, in yt-dlp's selector language. yt-dlp tries the
+ * alternatives in order and takes the first that matches anything. Each comes in two shapes,
+ * as yt-dlp's own default does: separate video and audio, then a single file.
  *
- * 1. The best rendition that is H.264 or H.265, because that one is not encoded at all.
- * 2. The site has neither, so an encode is certain: a rendition of at most 720p.
+ * 1. The best rendition that is H.264 or H.265 and small enough to keep, because that one is
+ *    not encoded at all. A long video therefore gets a smaller rendition, still as a copy,
+ *    down to the smallest worth watching.
+ * 2. Nothing can be kept, so an encode is certain: a rendition no bigger than the encode will
+ *    be, on the smaller side (landscape or unknown by its height, portrait by its width).
  * 3. Whatever there is.
  */
-const VIDEO_FORMAT = [
-  `bv*${KEPT_CODEC}${SIZED}+ba`,
-  `b${KEPT_CODEC}${SIZED}`,
-  `(bv*${SMALL_LANDSCAPE}/bv*${SMALL_PORTRAIT})+ba`,
-  `b${SMALL_LANDSCAPE}`,
-  `b${SMALL_PORTRAIT}`,
-  'bv*+ba',
-  'b',
-].join('/');
+export const videoFormat = ({ video, total, shortSide }: DownloadLimits): string => {
+  const landscape = `[aspect_ratio>=?1][height<=?${shortSide}]`;
+  const portrait = `[width<=${shortSide}]`;
+  return [
+    `bv*${KEPT_CODEC}${SIZED}${WATCHABLE}${fits(video)}+ba`,
+    `b${KEPT_CODEC}${SIZED}${WATCHABLE}${fits(total)}`,
+    `(bv*${landscape}/bv*${portrait})+ba`,
+    `b${landscape}`,
+    `b${portrait}`,
+    'bv*+ba',
+    'b',
+  ].join('/');
+};
 
 /** Extractor and id only: titles carry emoji and characters Windows refuses in file names. */
 const OUTPUT_TEMPLATE = '%(extractor)s-%(id)s.%(ext)s';
@@ -108,11 +131,14 @@ const sortOrder = (options: MediaOptions, maxResolution?: number): string =>
     'channels:2',
   ].join(',');
 
-/** Pure. Format selection shared by probe and download, so the probed width/height describe the file we will fetch. */
-export const selectionArgs = (options: MediaOptions, purpose: Purpose): string[] => [
-  ...(purpose === 'video'
-    ? ['-f', VIDEO_FORMAT, '-S', sortOrder(options)]
-    : ['-S', sortOrder(options, ENCODED_RESOLUTION)]),
+/** Pure. Which of a site's formats to download. */
+export const selectionArgs = (options: MediaOptions, wanted: Wanted): string[] =>
+  wanted.kind === 'video'
+    ? ['-f', videoFormat(wanted.limits), '-S', sortOrder(options)]
+    : ['-S', sortOrder(options, GIF_RESOLUTION)];
+
+/** One video from sites yt-dlp knows by name, with the browser's logins when configured. */
+const siteArgs = (options: MediaOptions): string[] => [
   '--use-extractors',
   'default,-generic',
   '--no-playlist',
@@ -124,7 +150,7 @@ export const selectionArgs = (options: MediaOptions, purpose: Purpose): string[]
 /** Pure. Arguments that print one video's metadata as JSON and download nothing. */
 export const probeArgs = (url: string, options: MediaOptions): string[] => [
   ...BASE_ARGS,
-  ...selectionArgs(options, 'video'),
+  ...siteArgs(options),
   '-j',
   ...urlArgs(url),
 ];
@@ -134,10 +160,11 @@ export const downloadArgs = (
   url: string,
   dir: string,
   options: MediaOptions,
-  purpose: Purpose,
+  wanted: Wanted,
 ): string[] => [
   ...BASE_ARGS,
-  ...selectionArgs(options, purpose),
+  ...selectionArgs(options, wanted),
+  ...siteArgs(options),
   '--merge-output-format',
   'mp4',
   '--restrict-filenames',
@@ -159,18 +186,13 @@ export const parseVideoInfo = (url: string, json: unknown): VideoInfo => {
   const id = text(info.id);
   if (!extractor || !id) throw new Error(`yt-dlp did not identify a video at ${url}`);
 
-  // The thumbnail ends up in a page other people load, so it has to be a web address too.
-  const thumbnail = parseHttpUrl(text(info.thumbnail) ?? '');
-  const width = positive(info.width);
-  const height = positive(info.height);
+  const durationSeconds = positive(info.duration);
   return {
     url,
     extractor,
     id,
     title: text(info.title) ?? id,
-    ...(thumbnail === undefined ? {} : { thumbnail }),
-    ...(width === undefined ? {} : { width }),
-    ...(height === undefined ? {} : { height }),
+    ...(durationSeconds === undefined ? {} : { durationSeconds }),
   };
 };
 
@@ -207,11 +229,11 @@ export const download = async (
   url: string,
   dir: string,
   options: MediaOptions,
-  purpose: Purpose,
+  wanted: Wanted,
 ): Promise<string> =>
   parseDownloadOutput(
     url,
-    await run(YT_DLP, downloadArgs(url, dir, options, purpose), { timeoutMs: DOWNLOAD_TIMEOUT }),
+    await run(YT_DLP, downloadArgs(url, dir, options, wanted), { timeoutMs: DOWNLOAD_TIMEOUT }),
   );
 
 /** Updates yt-dlp in place (`yt-dlp -U`) and resolves to its one-line summary. */

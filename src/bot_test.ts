@@ -6,11 +6,11 @@ import {
   type BotDeps,
   type CommandData,
   commandsFor,
-  escapeMarkdown,
   failureReply,
   isTooLarge,
   isTransient,
   linkReply,
+  linkText,
   MESSAGE_LIMIT,
   parseRequest,
   type Responder,
@@ -102,33 +102,52 @@ Deno.test('truncate never exceeds the limit or splits a surrogate pair', () => {
   assertEquals(cut, '😀…');
 });
 
-Deno.test('escapeMarkdown', () => {
-  assertEquals(
-    escapeMarkdown('*bold* _it_ [x](y) @everyone'),
-    '\\*bold\\* \\_it\\_ \\[x\\]\\(y\\) \\@everyone',
-  );
+Deno.test('linkText: a title that Discord shows as written and never as raw markup', () => {
+  const cases: [title: string, expected: string][] = [
+    // Harmless in link text, so untouched.
+    [
+      'Rick Astley - Never Gonna Give You Up (Official Video)',
+      'Rick Astley - Never Gonna Give You Up (Official Video)',
+    ],
+    [
+      'Song | Artist ~ live #1 @home 100% C:\\clips',
+      'Song | Artist ~ live #1 @home 100% C:\\clips',
+    ],
+    ['Pokémon: ポケモン — “Été”', 'Pokémon: ポケモン — “Été”'],
+    ['see example.com/x?y=1', 'see example.com/x?y=1'],
+    // Formatting cannot be escaped, so it is swapped for lookalikes.
+    ['*a* **b** _c_ `d`', '∗a∗ ∗∗b∗∗ ˍcˍ ˋdˋ'],
+    ['||spoiler|| ~~gone~~', 'ǀǀspoilerǀǀ ∼∼gone∼∼'],
+    ['my_file_name 2*3', 'myˍfileˍname 2∗3'],
+    // What would stop the link from being a link.
+    ['[HD] part [2', '(HD) part (2'],
+    ['watch https://example.com/x and HTTP://B.CO', 'watch example.com/x and B.CO'],
+    ['hi <@123> in <#456> <:kek:789> I <3 U', 'hi ‹@123› in ‹#456› ‹:kek:789› I ‹3 U'],
+    ['@everyone @here @hereford', 'everyone here hereford'],
+    ['🔥 INSANE 😂😂 clip 👨‍👩‍👧 🇺🇸 👍🏽 ❤️', 'INSANE clip'],
+    ['Top 1️⃣0 #️⃣ tags', 'Top 10 # tags'],
+    ['one\n two\t three ', 'one two three'],
+    ['😀', ''],
+  ];
+  for (const [title, expected] of cases) assertEquals(linkText(title), expected, title);
 });
 
-Deno.test('linkReply: masked link with an escaped, one-line title', () => {
+Deno.test('linkReply: masked link with a one-line title', () => {
   assertEquals(
-    linkReply('A *great*\nvideo', 'https://v.example.com/youtube-abc.mp4'),
-    '[A \\*great\\* video](https://v.example.com/youtube-abc.mp4)',
+    linkReply('A *great*\nvideo 🔥', 'https://v.example.com/video/youtube-abc'),
+    '[A ∗great∗ video](https://v.example.com/video/youtube-abc)',
   );
-  assertEquals(
-    linkReply('  ', 'https://v.example.com/a.mp4'),
-    '[Video](https://v.example.com/a.mp4)',
-  );
+  for (const blank of ['  ', '😀']) {
+    assertEquals(linkReply(blank, 'https://v.example.com/a'), '[Video](https://v.example.com/a)');
+  }
 });
 
-Deno.test('linkReply: long titles fit in one message without a dangling escape', () => {
-  const url = 'https://v.example.com/youtube-abc.mp4';
-  for (const title of ['a'.repeat(5000), '*'.repeat(5000), `a${'*'.repeat(5000)}`]) {
+Deno.test('linkReply: long titles fit in one message', () => {
+  const url = 'https://v.example.com/video/youtube-abc';
+  for (const title of ['a'.repeat(5000), '*'.repeat(5000), '😀a'.repeat(5000)]) {
     const reply = linkReply(title, url);
     assert(reply.length <= MESSAGE_LIMIT, `${reply.length}`);
     assert(reply.endsWith(`…](${url})`));
-    // An odd run of backslashes before the ellipsis would escape it, not a character.
-    const run = /\\*(?=…\]\()/.exec(reply)?.[0].length ?? 0;
-    assertEquals(run % 2, 0);
   }
 });
 
@@ -215,18 +234,17 @@ const INFO: VideoInfo = { url: 'https://x.com/a', extractor: 'x', id: 'a', title
 
 const fakeMedia = (bytes: number): Media => ({
   probe: () => Promise.resolve(INFO),
-  video: async (_url, dir) => {
+  video: async (_info, dir) => {
     const path = join(dir, 'x-a.mp4');
     await Deno.writeFile(path, new Uint8Array(bytes));
-    return { path, bytes };
+    return { path, bytes, width: 1280, height: 720, durationSeconds: 60 };
   },
+  poster: () => Promise.reject(new Error('no poster for a file')),
   gif: () => Promise.reject(new Error('no gif for you')),
 });
 
 const fakeShare: Share = {
-  probe: () => Promise.resolve(INFO),
-  videoUrl: () => 'https://v.example.com/x-a.mp4',
-  publish: () => Promise.resolve('https://v.example.com/x-a.mp4'),
+  publish: () => Promise.resolve({ title: 'Cat', url: 'https://v.example.com/video/x-a' }),
 };
 
 const deps = (recorded: Recorded, media: Media, share?: Share): BotDeps => ({
@@ -246,7 +264,7 @@ Deno.test('answerDl: link mode replies with the masked link', async () => {
     dl('https://x.com/a'),
   );
   assertEquals(recorded.calls, ['defer', 'edit']);
-  assertEquals(recorded.edits[0]?.content, '[Cat](https://v.example.com/x-a.mp4)');
+  assertEquals(recorded.edits[0]?.content, '[Cat](https://v.example.com/video/x-a)');
   assertEquals(recorded.edits[0]?.allowedMentions, { parse: [] });
   assertEquals(recorded.errors, []);
 });

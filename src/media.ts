@@ -1,7 +1,8 @@
 /** The download and encode pipeline: yt-dlp, then exactly one ffmpeg pass, which copies whatever it can. */
 
 import { basename, extname, join } from '@std/path';
-import type { Logger, Media, MediaFile, MediaOptions } from './types.ts';
+import type { Logger, Media, MediaOptions } from './types.ts';
+import { downloadLimits } from './budget.ts';
 import {
   describePlan,
   encodeArgs,
@@ -9,11 +10,12 @@ import {
   gifArgs,
   type MediaProbe,
   planEncode,
+  posterArgs,
   probeFile,
 } from './ffmpeg.ts';
 import { megabytes, SECOND, seconds } from './format.ts';
 import { createLimiter } from './limit.ts';
-import { download, probe, type Purpose } from './ytdlp.ts';
+import { download, probe, type Wanted } from './ytdlp.ts';
 
 /** Downloads go one level down, so the finished file can keep the download's name. */
 const SOURCE_DIR = 'source';
@@ -45,9 +47,9 @@ const outputPath = (dir: string, source: string, extension: string): string =>
 export const createMedia = (options: MediaOptions, log: Logger): Media => {
   const limit = createLimiter(CONCURRENT_JOBS);
 
-  const fetchSource = async (url: string, dir: string, purpose: Purpose): Promise<Source> => {
+  const fetchSource = async (url: string, dir: string, wanted: Wanted): Promise<Source> => {
     const started = performance.now();
-    const path = await download(url, join(dir, SOURCE_DIR), options, purpose);
+    const path = await download(url, join(dir, SOURCE_DIR), options, wanted);
     const elapsed = (performance.now() - started) / SECOND;
     const source = { path, probe: await probeFile(path) };
     log.info(
@@ -57,35 +59,52 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
   };
 
   /** Runs one ffmpeg pass and reports what came out of it. */
-  const produce = async (output: string, args: readonly string[]): Promise<MediaFile> => {
+  const produce = async (output: string, args: readonly string[]): Promise<MediaProbe> => {
     const started = performance.now();
     await ffmpeg(args);
     const elapsed = (performance.now() - started) / SECOND;
-    // The one look at the result: its frames and dimensions go in the log, its size to the caller.
+    // The one look at the result: it goes in the log, and its size and dimensions to the caller.
     const produced = await probeFile(output);
     log.info(`produced ${basename(output)} in ${seconds(elapsed)}: ${describeProbe(produced)}`);
-    return { path: output, bytes: produced.bytes };
+    return produced;
   };
 
   return {
     probe: (url) => probe(url, options),
 
-    video: (url, dir) =>
+    video: (info, dir) =>
       limit(async () => {
-        const source = await fetchSource(url, dir, 'video');
+        // Worked out before the download: a video too long to post fails here, having cost nothing.
+        const limits = downloadLimits(info.durationSeconds);
+        const source = await fetchSource(info.url, dir, { kind: 'video', limits });
         const plan = planEncode(source.probe, options.codec);
         log.info(`plan for ${basename(source.path)}: ${describePlan(plan)}`);
         // Even a plan that copies both streams goes through ffmpeg: the remux is cheap
         // and it is what guarantees faststart, the hvc1 tag and a container with nothing extra in it.
         const output = outputPath(dir, source.path, 'mp4');
-        return await produce(output, encodeArgs(source.path, output, plan));
+        const { bytes, durationSeconds, video } = await produce(
+          output,
+          encodeArgs(source.path, output, plan),
+        );
+        if (!video) throw new Error('The finished file has no video stream');
+        return { path: output, bytes, durationSeconds, width: video.width, height: video.height };
       }),
+
+    poster: async (video, dir) => {
+      const output = outputPath(dir, video.path, 'jpg');
+      const { bytes } = await produce(
+        output,
+        posterArgs(video.path, output, video.durationSeconds),
+      );
+      return { path: output, bytes };
+    },
 
     gif: (url, dir) =>
       limit(async () => {
-        const source = await fetchSource(url, dir, 'gif');
+        const source = await fetchSource(url, dir, { kind: 'gif' });
         const output = outputPath(dir, source.path, 'avif');
-        return await produce(output, gifArgs(source.path, output));
+        const { bytes } = await produce(output, gifArgs(source.path, output));
+        return { path: output, bytes };
       }),
   };
 };

@@ -3,7 +3,6 @@
   "specifiers": {
     "jsr:@std/assert@^1.0.19": "1.0.19",
     "jsr:@std/async@^1.5.1": "1.5.1",
-    "jsr:@std/crypto@^1.1.0": "1.1.0",
     "jsr:@std/data-structures@^1.1.3": "1.1.3",
     "jsr:@std/html@^1.0.7": "1.0.7",
     "jsr:@std/internal@^1.0.12": "1.0.14",
@@ -24,9 +23,6 @@
       "dependencies": [
         "jsr:@std/data-structures"
       ]
-    },
-    "@std/crypto@1.1.0": {
-      "integrity": "b8d6d0a6377a32b213af2661ed7bf1062d94feac0c57def5526a8e74a95c3ec8"
     },
     "@std/data-structures@1.1.3": {
       "integrity": "a5ec67199e79ee5b29123474d93fa9a47701ec08a4ef3bd1b623a36476306c5b"
@@ -105,7 +101,6 @@
     "dependencies": [
       "jsr:@std/assert@^1.0.19",
       "jsr:@std/async@^1.5.1",
-      "jsr:@std/crypto@^1.1.0",
       "jsr:@std/html@^1.0.7",
       "jsr:@std/path@^1.1.6",
       "npm:aws4fetch@^1.0.20",

@@ -8,7 +8,7 @@
 
 import { assert, assertEquals, assertLess, assertLessOrEqual } from '@std/assert';
 import { basename, dirname, extname } from '@std/path';
-import type { Logger, MediaFile } from './types.ts';
+import type { Logger, VideoFile } from './types.ts';
 import { probeFile } from './ffmpeg.ts';
 import { createMedia } from './media.ts';
 import { run, withTempDir } from './process.ts';
@@ -84,7 +84,7 @@ const names = async (dir: string): Promise<string[]> =>
 const strays = async (dir: string): Promise<string[]> =>
   (await names(dir)).filter((name) => /\.(part|ytdl|mp4|mkv|webm|m4a|avif)$/.test(name));
 
-const assertVideo = async (file: MediaFile, dir: string): Promise<void> => {
+const assertVideo = async (file: VideoFile, dir: string): Promise<void> => {
   const stem = basename(file.path, extname(file.path));
   assertEquals(dirname(file.path), dir);
   assertEquals(extname(file.path), '.mp4');
@@ -103,6 +103,9 @@ const assertVideo = async (file: MediaFile, dir: string): Promise<void> => {
   assert(probe.video);
   assertEquals(probe.video.width % 2, 0);
   assertEquals(probe.video.height % 2, 0);
+  // What the page declares to Discord is what the file is.
+  assertEquals([file.width, file.height], [probe.video.width, probe.video.height]);
+  assertEquals(file.durationSeconds, probe.durationSeconds);
 
   if (probe.audio) assert(['aac', 'opus'].includes(probe.audio.codec), probe.audio.codec);
 
@@ -124,7 +127,7 @@ Deno.test({
 
     assertEquals(info.url, url);
     assert(info.extractor !== '' && info.id !== '');
-    assert(info.width && info.height, 'the probe should know the dimensions');
+    assert(info.durationSeconds, 'the probe should know the length');
     assertLess(elapsed, PROBE_BUDGET_MS);
   },
 });
@@ -139,12 +142,26 @@ for (const codec of ['h265', 'h264'] as const) {
         const { log, lines } = recorder();
         const cwdBefore = await strays(Deno.cwd());
 
-        const file = await createMedia({ codec }, log).video(url, dir);
+        const media = createMedia({ codec }, log);
+        const file = await media.video(await media.probe(url), dir);
 
         await assertVideo(file, dir);
         assertEquals(await strays(Deno.cwd()), cwdBefore);
         // One line each for the download, the plan and the result.
         assertEquals(lines.length, 3, lines.join('\n'));
+
+        // The poster is one frame of that file, no wider than a link preview needs.
+        const poster = await media.poster(file, dir);
+        assertEquals(poster.path, file.path.replace(/\.mp4$/, '.jpg'));
+        assertEquals(poster.bytes, (await Deno.stat(poster.path)).size);
+        const still = (await probeFile(poster.path)).video;
+        assert(still);
+        assertEquals(still.codec, 'mjpeg');
+        assertLessOrEqual(still.width, 1280);
+        assertEquals(
+          Math.round(still.width / still.height * 10),
+          Math.round(file.width / file.height * 10),
+        );
       }),
   });
 }

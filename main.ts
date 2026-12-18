@@ -3,13 +3,12 @@
 import { createDiscordBot } from './src/bot.ts';
 import { loadConfig, logFilePath } from './src/config.ts';
 import { DAY, HOUR, userMessage } from './src/format.ts';
-import { createPageHandler } from './src/http.ts';
 import { createLogger } from './src/log.ts';
 import { createMedia } from './src/media.ts';
 import { sweepTempDirs } from './src/process.ts';
 import { createR2Store } from './src/r2.ts';
 import { createShare } from './src/share.ts';
-import type { Logger, PagesConfig, Share } from './src/types.ts';
+import type { Logger } from './src/types.ts';
 import { selfUpdate } from './src/ytdlp.ts';
 
 /** No job lasts this long, so a temp directory this old belongs to a run that is gone. */
@@ -25,15 +24,6 @@ const keepYtDlpFresh = (log: Logger): void => {
 
   update();
   setInterval(update, DAY);
-};
-
-/** Serves the link pages on loopback only: the Cloudflare Tunnel is the one way in from outside. */
-const servePages = (pages: PagesConfig, share: Share, log: Logger): void => {
-  Deno.serve({
-    hostname: '127.0.0.1',
-    port: pages.port,
-    onListen: ({ hostname, port }) => log.info(`link pages on http://${hostname}:${port}`),
-  }, createPageHandler({ share, key: pages.key, log }));
 };
 
 const sweepStaleTempDirs = async (log: Logger): Promise<void> => {
@@ -68,16 +58,14 @@ try {
   await sweepStaleTempDirs(log);
 
   const media = createMedia(config.media, log);
-  const share = config.share &&
-    createShare({ media, codec: config.media.codec, store: createR2Store(config.share), log });
-  if (share && config.share?.pages) servePages(config.share.pages, share, log);
+  const share = config.share && createShare({ media, store: createR2Store(config.share), log });
   if (!share) log.info('R2 is not configured: videos are uploaded to Discord instead of linked');
 
   keepYtDlpFresh(log);
   await createDiscordBot({ token: config.discordToken, media, share, log }).start();
 } catch (error) {
   // Caught here because the rejection listener above would only log it, and leave a process
-  // that looks alive (the page server and the update timer keep it running) but never answers.
+  // that looks alive (the update timer keeps it running) but never answers.
   log.error('could not start', error);
   Deno.exit(1);
 }

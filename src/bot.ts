@@ -149,22 +149,54 @@ export const truncate = (text: string, max: number): string => {
   return `${text.slice(0, safeEnd)}…`;
 };
 
-/** Escapes characters that Discord markdown would format, so a title shows as written. */
-export const escapeMarkdown = (text: string): string =>
-  text.replace(/[\\*_~`|[\]()<>#@:-]/g, '\\$&');
+/**
+ * What Discord acts on inside the text of a masked link, and what stands in for it. Nothing
+ * can be escaped there: Discord prints a backslash in link text instead of obeying it. So
+ * each of these becomes a character that looks the same and means nothing. A lone `|` or
+ * `~` formats nothing and stays. Each was checked in the client on 2026-12-18.
+ */
+const LOOKALIKES: Readonly<Record<string, string>> = {
+  '*': '∗',
+  '_': 'ˍ',
+  '`': 'ˋ',
+  '||': 'ǀǀ',
+  '~~': '∼∼',
+  // An unmatched `[` starts the link over from there.
+  '[': '(',
+  ']': ')',
+  // `<@id>`, `<#id>` and `<:name:id>` are mentions and custom emoji: see `linkText`.
+  '<': '‹',
+  '>': '›',
+};
 
 /**
- * `[title](videoUrl)`: Discord embeds the direct mp4 behind a masked link inline. The
- * title is flattened to one line, escaped and shortened so the message fits.
+ * Every code point that only an emoji has: the pictures, and what turns other text into one
+ * (flag letters, skin tones, the emoji-style selector, the keycap, flag tags), each with the
+ * joiner in front of it that combines emoji. A joiner between letters stays, since Indic
+ * scripts shape letters with it, and so do the digits of a keycap.
  */
-export const linkReply = (title: string, videoUrl: string): string => {
-  const budget = MESSAGE_LIMIT - videoUrl.length - '[]()'.length;
-  const escaped = escapeMarkdown(title.replace(/\s+/g, ' ').trim() || 'Video');
-  const cut = truncate(escaped, budget);
-  // A cut between a backslash and the character it escapes would escape the closing `]`.
-  const trailing = /\\+(?=…$)/.exec(cut)?.[0].length ?? 0;
-  const text = trailing % 2 === 1 ? `${cut.slice(0, -2)}…` : cut;
-  return `[${text}](${videoUrl})`;
+const EMOJI =
+  /\u200D?[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u{FE0F}\u{20E3}\u{E0020}-\u{E007F}]/gu;
+
+/**
+ * A title as it can stand in `[…](url)`, on one line. Discord shows the whole link as raw
+ * text when its text holds an emoji, a mention or a web address, so emoji are dropped,
+ * `@everyone` loses its `@`, and an address loses the `http://` that makes it one. The
+ * video plays either way; this keeps the message tidy.
+ */
+export const linkText = (title: string): string =>
+  title
+    .replace(EMOJI, '')
+    .replace(/https?:\/\//gi, '')
+    .replace(/@(?=everyone|here)/g, '')
+    .replace(/[*_`[\]<>]|\|\||~~/g, (match) => LOOKALIKES[match] ?? match)
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** `[title](url)`: a masked link, which Discord follows to the player it shows inline. */
+export const linkReply = (title: string, url: string): string => {
+  const budget = MESSAGE_LIMIT - url.length - '[]()'.length;
+  return `[${truncate(linkText(title) || 'Video', budget)}](${url})`;
 };
 
 /** What discordeno's REST errors keep in `cause`: Discord's status and response body. */
@@ -216,12 +248,13 @@ const fulfil = async (
 ): Promise<InteractionCallbackData> => {
   // `parseRequest` lets `link` through only when sharing is set up.
   if (mode === 'link' && share !== undefined) {
-    const info = await share.probe(url);
-    return textMessage(linkReply(info.title, await share.publish(info)));
+    const published = await share.publish(url);
+    return textMessage(linkReply(published.title, published.url));
   }
 
   return await withTempDir(async (dir) => {
-    const file = await (mode === 'gif' ? media.gif(url, dir) : media.video(url, dir));
+    const file =
+      await (mode === 'gif' ? media.gif(url, dir) : media.video(await media.probe(url), dir));
     // Read into memory here, because the directory is gone by the time the reply is sent.
     const blob = new Blob([await Deno.readFile(file.path)]);
     return { files: [{ name: basename(file.path), blob }], allowedMentions: NO_MENTIONS };

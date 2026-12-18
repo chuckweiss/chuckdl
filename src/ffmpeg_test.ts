@@ -9,6 +9,7 @@ import {
   type MediaProbe,
   parseMediaProbe,
   planEncode,
+  posterArgs,
   type Size,
 } from './ffmpeg.ts';
 
@@ -352,10 +353,11 @@ Deno.test('planEncode keeps H.264 and H.265 as they are and encodes everything e
   }
 });
 
-Deno.test('planEncode encodes a download too big for Discord to play, even one it could keep', () => {
+Deno.test('planEncode encodes a download too big for Discord to show promptly, sized by its length', () => {
   const hd = { width: 1920, height: 1080, bitrate: 4_000_000 };
-  const sized = (bytes: number, video: Partial<Video> = {}): MediaProbe => ({
+  const sized = (bytes: number, seconds: number, video: Partial<Video> = {}): MediaProbe => ({
     ...source({ ...hd, ...video }),
+    durationSeconds: seconds,
     bytes,
   });
   const encoded: EncodePlan['video'] = {
@@ -366,16 +368,65 @@ Deno.test('planEncode encodes a download too big for Discord to play, even one i
     scale: { width: 1280, height: 720 },
   };
 
-  assertEquals(planEncode(sized(475_000_000), 'h265').video, { kind: 'copy', codec: 'h264' });
-  assertEquals(planEncode(sized(475_000_001), 'h265').video, encoded);
-  assertEquals(planEncode(sized(2_000_000_000, { codec: 'hevc' }), 'h265').video, encoded);
+  assertEquals(planEncode(sized(250_000_000, 500), 'h265').video, { kind: 'copy', codec: 'h264' });
+  // Short enough that the codec's own ceiling is the smaller one.
+  assertEquals(planEncode(sized(250_000_001, 500), 'h265').video, encoded);
+  assertEquals(planEncode(sized(2_000_000_000, 500, { codec: 'hevc' }), 'h265').video, encoded);
   // Already 720p: there is nothing to scale, only a bitrate to bring down.
   assertEquals(
-    planEncode(sized(600_000_000, { width: 1280, height: 720 }), 'h264').video,
+    planEncode(sized(600_000_000, 500, { width: 1280, height: 720 }), 'h264').video,
     { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 2_500_000 },
   );
   // The audio is kept all the same.
-  assertEquals(planEncode(sized(2_000_000_000), 'h265').audio, { kind: 'copy' });
+  assertEquals(planEncode(sized(2_000_000_000, 500), 'h265').audio, { kind: 'copy' });
+
+  // 26 minutes: 250 MB less the margins is 1225 kbit/s, of which the sound keeps its 128.
+  assertEquals(planEncode(sized(612_000_000, 1541), 'h265'), {
+    videoStream: 0,
+    video: { ...encoded, maxBitrate: 1_096_965 },
+    audio: { kind: 'copy' },
+  });
+  // Two hours: a smaller picture, and sound small enough to leave it something.
+  assertEquals(planEncode(sized(3_000_000_000, 7200), 'h265'), {
+    videoStream: 0,
+    video: { ...encoded, maxBitrate: 207_888, scale: { width: 640, height: 360 } },
+    audio: { kind: 'encode', bitrate: 48_000 },
+  });
+  // Sound of unknown bitrate is counted at what stereo on the web tops out at.
+  assertEquals(
+    planEncode({ ...sized(612_000_000, 1541), audio: { codec: 'opus' } }, 'h265').video,
+    { ...encoded, maxBitrate: 1_064_965 },
+  );
+  // A codec that has to be encoded is sized the same way, however small the download.
+  assertEquals(
+    planEncode(
+      sized(90_000_000, 7200, { codec: 'vp9', width: 640, height: 360, bitrate: 90_000 }),
+      'h265',
+    ),
+    {
+      videoStream: 0,
+      video: { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 207_888 },
+      audio: { kind: 'encode', bitrate: 48_000 },
+    },
+  );
+});
+
+Deno.test('planEncode refuses a video too long to fit at any size', () => {
+  const long: MediaProbe = { ...source({ codec: 'vp9' }), durationSeconds: 10 * 3600 };
+  assertThrows(() => planEncode(long, 'h265'), Error, 'This video is 10.0 hours long');
+});
+
+Deno.test('posterArgs: one frame a little way in, scaled down to 1280 wide at most', () => {
+  const args = (seconds: number) => posterArgs('in.mp4', 'out.jpg', seconds);
+  assertEquals(args(1541.3), [
+    ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-ss', '10.000', '-i', 'in.mp4', '-map', '0:V:0', '-frames:v', '1'],
+    ...['-vf', "scale='min(1280,iw)':-2", '-q:v', '3', '-update', '1', 'out.jpg'],
+  ]);
+  const seek = (seconds: number) => args(seconds)[args(seconds).indexOf('-ss') + 1];
+  assertEquals(seek(19), '1.900');
+  assertEquals(seek(0), '0.000');
+  assertEquals(seek(36000), '10.000');
 });
 
 Deno.test('planEncode keeps AAC and Opus and encodes every other audio codec', () => {

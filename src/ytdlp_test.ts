@@ -1,4 +1,5 @@
 import { assertEquals, assertThrows } from '@std/assert';
+import type { DownloadLimits } from './budget.ts';
 import type { MediaOptions, VideoInfo } from './types.ts';
 import {
   downloadArgs,
@@ -6,8 +7,9 @@ import {
   parseProbeOutput,
   parseVideoInfo,
   probeArgs,
-  type Purpose,
   selectionArgs,
+  videoFormat,
+  type Wanted,
 } from './ytdlp.ts';
 
 const H265: MediaOptions = { codec: 'h265' };
@@ -28,11 +30,21 @@ const REFUSED_URLS: readonly string[] = [
   'http://localhost:8787/video',
 ];
 
+/** A 26-minute video: what `downloadLimits(1541)` allows. */
+const LIMITS: DownloadLimits = {
+  video: { bytes: 214_180_000, bitrate: 1_111_901 },
+  total: { bytes: 245_000_000, bitrate: 1_271_901 },
+  shortSide: 720,
+};
+const VIDEO: Wanted = { kind: 'video', limits: LIMITS };
+const GIF: Wanted = { kind: 'gif' };
+
 /** Spelled out, because the string is the behaviour: yt-dlp's choices with it were checked on real videos. */
-const KEPT = "[vcodec~=?'(?i)^(avc|hev|hvc|hevc|[hx][.]?26[45])'][height>0]";
+const KEPT =
+  "[vcodec~=?'(?i)^(avc|hev|hvc|hevc|[hx][.]?26[45])'][height>0][width>=?360][height>=?360]";
 const VIDEO_FORMAT = [
-  `bv*${KEPT}+ba`,
-  `b${KEPT}`,
+  `bv*${KEPT}[filesize<?214180000][filesize_approx<?214180000][tbr<?1111]+ba`,
+  `b${KEPT}[filesize<?245000000][filesize_approx<?245000000][tbr<?1271]`,
   '(bv*[aspect_ratio>=?1][height<=?720]/bv*[width<=720])+ba',
   'b[aspect_ratio>=?1][height<=?720]',
   'b[width<=720]',
@@ -40,55 +52,77 @@ const VIDEO_FORMAT = [
   'b',
 ].join('/');
 
-Deno.test('selectionArgs: a video wants the best H.264 or H.265, a GIF a small rendition of anything', () => {
-  const common = ['--use-extractors', 'default,-generic', '--no-playlist', '--playlist-items', '1'];
-  const cases: ReadonlyArray<readonly [MediaOptions, Purpose, string[]]> = [
+Deno.test('videoFormat: the best H.264 or H.265 that fits, else a rendition the size of the encode', () => {
+  assertEquals(videoFormat(LIMITS), VIDEO_FORMAT);
+
+  // Without a length there is no bitrate to compare, only the sizes a site states.
+  const unknown = videoFormat({
+    video: { bytes: 245_000_000 },
+    total: { bytes: 245_000_000 },
+    shortSide: 720,
+  });
+  assertEquals(unknown.split('/').slice(0, 2), [
+    `bv*${KEPT}[filesize<?245000000][filesize_approx<?245000000]+ba`,
+    `b${KEPT}[filesize<?245000000][filesize_approx<?245000000]`,
+  ]);
+
+  // Two hours: nothing over 360p is fetched for the encode that follows.
+  const long = videoFormat({
+    video: { bytes: 101_000_000, bitrate: 112_222 },
+    total: { bytes: 245_000_000, bitrate: 272_222 },
+    shortSide: 360,
+  });
+  assertEquals(long.split('/'), [
+    `bv*${KEPT}[filesize<?101000000][filesize_approx<?101000000][tbr<?112]+ba`,
+    `b${KEPT}[filesize<?245000000][filesize_approx<?245000000][tbr<?272]`,
+    '(bv*[aspect_ratio>=?1][height<=?360]',
+    'bv*[width<=360])+ba',
+    'b[aspect_ratio>=?1][height<=?360]',
+    'b[width<=360]',
+    'bv*+ba',
+    'b',
+  ]);
+});
+
+Deno.test('selectionArgs: a video wants the best H.264 or H.265 that fits, a GIF a small rendition of anything', () => {
+  const cases: ReadonlyArray<readonly [MediaOptions, Wanted, string[]]> = [
     [
       { codec: 'h265' },
-      'video',
-      [
-        '-f',
-        VIDEO_FORMAT,
-        '-S',
-        'lang,res,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2',
-        ...common,
-      ],
+      VIDEO,
+      ['-f', VIDEO_FORMAT, '-S', 'lang,res,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2'],
     ],
     [
       { codec: 'h264' },
-      'video',
-      [
-        '-f',
-        VIDEO_FORMAT,
-        '-S',
-        'lang,res,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2',
-        ...common,
-      ],
+      VIDEO,
+      ['-f', VIDEO_FORMAT, '-S', 'lang,res,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2'],
     ],
     // No `-f`: yt-dlp's default takes the best of whatever the 720 cap leaves.
-    [{ codec: 'h265' }, 'gif', [
-      '-S',
-      'lang,res:720,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2',
-      ...common,
-    ]],
-    [
-      { codec: 'h265', cookiesFromBrowser: 'firefox' },
-      'gif',
-      [
-        ...['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2'],
-        ...common,
-        ...['--cookies-from-browser', 'firefox'],
-      ],
-    ],
-    [
-      { codec: 'h264', cookiesFromBrowser: '' },
-      'gif',
-      ['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2', ...common],
-    ],
+    [{ codec: 'h265' }, GIF, ['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2']],
+    [{ codec: 'h264' }, GIF, ['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2']],
   ];
 
-  for (const [options, purpose, expected] of cases) {
-    assertEquals(selectionArgs(options, purpose), expected);
+  for (const [options, wanted, expected] of cases) {
+    assertEquals(selectionArgs(options, wanted), expected);
+  }
+});
+
+Deno.test('one video from a site yt-dlp knows, with the browser logins when configured', () => {
+  const site = ['--use-extractors', 'default,-generic', '--no-playlist', '--playlist-items', '1'];
+  const cases: ReadonlyArray<readonly [MediaOptions, string[]]> = [
+    [{ codec: 'h265' }, site],
+    [{ codec: 'h265', cookiesFromBrowser: '' }, site],
+    [{ codec: 'h265', cookiesFromBrowser: 'firefox' }, [
+      ...site,
+      '--cookies-from-browser',
+      'firefox',
+    ]],
+  ];
+  for (const [options, expected] of cases) {
+    for (const args of [probeArgs(URL_OK, options), downloadArgs(URL_OK, 'dir', options, GIF)]) {
+      const start = args.indexOf('--use-extractors');
+      assertEquals(args.slice(start, start + expected.length), expected);
+      assertEquals(args.includes('--cookies-from-browser'), expected.length > site.length);
+    }
   }
 });
 
@@ -103,13 +137,13 @@ Deno.test('probeArgs prints JSON and puts the url last, behind --', () => {
     '--match-filters',
     '!is_live',
   ]);
-  // Same selection as the video download, so the probed size is the downloaded size.
-  assertEquals(selectionArgs(H265, 'video').every((arg) => args.includes(arg)), true);
+  // No selection: the probe is asked who and how long, and what to fetch is decided from that.
+  assertEquals(args.includes('-f') || args.includes('-S'), false);
 });
 
 Deno.test('downloadArgs keeps every file in the given directory and puts the url last, behind --', () => {
   const dir = 'C:\\Temp\\chuckdl_abc\\source';
-  const args = downloadArgs(URL_OK, dir, { ...H265, cookiesFromBrowser: 'firefox' }, 'video');
+  const args = downloadArgs(URL_OK, dir, { ...H265, cookiesFromBrowser: 'firefox' }, VIDEO);
   const valueOf = (flag: string): string | undefined => args[args.indexOf(flag) + 1];
 
   assertEquals(args.slice(-2), ['--', URL_OK]);
@@ -120,7 +154,7 @@ Deno.test('downloadArgs keeps every file in the given directory and puts the url
   assertEquals(valueOf('--print'), 'after_move:%(filepath)j');
   assertEquals(valueOf('--cookies-from-browser'), 'firefox');
   assertEquals(valueOf('-f'), VIDEO_FORMAT);
-  assertEquals(downloadArgs(URL_OK, dir, H265, 'gif').includes('-f'), false);
+  assertEquals(downloadArgs(URL_OK, dir, H265, GIF).includes('-f'), false);
   for (const flag of ['--no-simulate', '--restrict-filenames', '--no-cache-dir', '--no-progress']) {
     assertEquals(args.includes(flag), true, flag);
   }
@@ -129,7 +163,7 @@ Deno.test('downloadArgs keeps every file in the given directory and puts the url
 Deno.test('urls that are not http(s) are refused before any arguments exist', () => {
   for (const url of REFUSED_URLS) {
     assertThrows(() => probeArgs(url, H265), Error, 'Not an http(s) URL', url);
-    assertThrows(() => downloadArgs(url, 'dir', H265, 'video'), Error, 'Not an http(s) URL', url);
+    assertThrows(() => downloadArgs(url, 'dir', H265, VIDEO), Error, 'Not an http(s) URL', url);
   }
   for (const url of ['http://example.com/v', 'https://example.com/v?x=--exec']) {
     assertEquals(probeArgs(url, H265).slice(-2), ['--', url]);
@@ -145,7 +179,7 @@ Deno.test('yt-dlp is handed the normalised url, without line breaks or a fragmen
   ];
   for (const [url, expected] of cases) {
     assertEquals(probeArgs(url, H265).slice(-2), ['--', expected]);
-    assertEquals(downloadArgs(url, 'dir', H265, 'video').slice(-2), ['--', expected]);
+    assertEquals(downloadArgs(url, 'dir', H265, VIDEO).slice(-2), ['--', expected]);
   }
 });
 
@@ -168,9 +202,7 @@ Deno.test('parseVideoInfo narrows yt-dlp JSON to the fields we use', () => {
         extractor: 'youtube',
         id: 'jNQXAC9IVRw',
         title: 'Me at the zoo',
-        thumbnail: 'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg',
-        width: 320,
-        height: 240,
+        durationSeconds: 19,
       },
     ],
     [
@@ -192,21 +224,21 @@ Deno.test('parseVideoInfo narrows yt-dlp JSON to the fields we use', () => {
       { url: URL_OK, extractor: 'vimeo', id: '9', title: '9' },
     ],
     [
-      'portrait, with a title that is not ASCII',
+      'a length with a fraction, and a title that is not ASCII',
       {
         extractor: 'reddit',
         id: 'abc',
         title: 'clip 🎉',
         width: 720,
         height: 1280,
+        duration: 12.5,
       },
       {
         url: URL_OK,
         extractor: 'reddit',
         id: 'abc',
         title: 'clip 🎉',
-        width: 720,
-        height: 1280,
+        durationSeconds: 12.5,
       },
     ],
   ];

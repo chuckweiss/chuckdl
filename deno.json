@@ -1,7 +1,7 @@
 {
   "tasks": {
     "start": {
-      "description": "Run the bot (and the link server, when it is configured)",
+      "description": "Run the bot",
       "command": "deno run -A --env-file=.env main.ts"
     },
     "server": {
@@ -16,14 +16,13 @@
     "check": "deno fmt --check && deno lint && deno check",
     "setup": {
       "description": "One-time install of the programs the bot shells out to",
-      "command": "winget.exe install --exact --accept-source-agreements --accept-package-agreements --silent yt-dlp.yt-dlp Gyan.FFmpeg Cloudflare.cloudflared"
+      "command": "winget.exe install --exact --accept-source-agreements --accept-package-agreements --silent yt-dlp.yt-dlp Gyan.FFmpeg"
     },
     "update": "deno update --latest"
   },
   "imports": {
     "@std/assert": "jsr:@std/assert@^1.0.19",
     "@std/async": "jsr:@std/async@^1.5.1",
-    "@std/crypto": "jsr:@std/crypto@^1.1.0",
     "@std/html": "jsr:@std/html@^1.0.7",
     "@std/path": "jsr:@std/path@^1.1.6",
     "aws4fetch": "npm:aws4fetch@^1.0.20",

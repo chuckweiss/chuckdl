@@ -1,6 +1,7 @@
 /** ffprobe and ffmpeg: what a file is, what to do with it, and the arguments that do it. */
 
 import type { Codec } from './types.ts';
+import { ASSUMED_AUDIO_BITRATE, type Fit, fitEncode, PROMPT_BYTES } from './budget.ts';
 import { MINUTE } from './format.ts';
 import { isRecord, positive, text } from './narrow.ts';
 import { run } from './process.ts';
@@ -9,22 +10,7 @@ const FFMPEG = 'ffmpeg';
 const FFPROBE = 'ffprobe';
 
 /**
- * The largest file Discord will play from a link. Discord does not play the link itself: it
- * plays it through its own media proxy, and the proxy refuses large files. Measured with files
- * on the R2 domain: 479 MB plays, 564 MB gets a player that fails with "source not supported",
- * and 847 MB gets no player at all. 475 MB is the largest size seen to play, rounded down, so a
- * download over it is encoded even when its codec could have been kept.
- */
-const MAX_PLAYABLE_BYTES = 475_000_000;
-
-/**
- * Cap on the smaller dimension of anything encoded here, so portrait video is capped by its
- * width. yt-dlp is asked for the same cap when it knows the download will be encoded.
- */
-const MAX_SHORT_SIDE = 720;
-
-/**
- * What an encode aims for, per codec. Bitrates are in bits per second.
+ * What an encode aims for, per codec, when its length leaves room. Bitrates are in bits per second.
  *
  * cq 32 was chosen with a slower preset: 1.0-1.4 Mbit/s at VMAF 91-93 on ordinary 720p60.
  * The ceilings: a rally onboard wants 3.4 Mbit/s of h265 at cq 32 and still scores VMAF 87 held
@@ -47,7 +33,11 @@ const KEPT_AUDIO: readonly string[] = ['aac', 'opus'];
  */
 const NVENC_PRESET = 'p1';
 
-/** Rate-control window. Two seconds held a 60 s clip to 2017 kbit/s against a 2000 kbit/s ceiling. */
+/**
+ * Rate-control window. The ceiling is what makes a long video fit, so it has to hold, and with
+ * `-maxrate` equal to it and this window it does: 307 kbit/s came out for 300 asked, 609 for 600,
+ * 2017 for 2000. A `-maxrate` above the target is what the encoder then spends (450 for 300).
+ */
 const VBV_SECONDS = 2;
 
 const ENCODER: Readonly<Record<Codec, string>> = { h264: 'h264_nvenc', h265: 'hevc_nvenc' };
@@ -83,6 +73,12 @@ const GIF_HEIGHT = 480;
  * one 720p keyframe and the picture turns to blocks. Chosen, not measured.
  */
 const MIN_MAX_BITRATE = 250_000;
+
+/** A poster wider than this is scaled down: it is a still for a link preview, not the video. */
+const POSTER_WIDTH = 1280;
+
+/** How far into a video its poster is taken, at most. Videos tend to open on black or a logo. */
+const POSTER_SECONDS = 10;
 
 /** Reading a local file's headers takes well under a second. */
 const PROBE_TIMEOUT = MINUTE;
@@ -250,28 +246,28 @@ const keptCodec = (video: NonNullable<MediaProbe['video']>): Codec | undefined =
   return undefined;
 };
 
-const planVideo = (
+const encodeVideo = (
   video: NonNullable<MediaProbe['video']>,
-  bytes: number,
   codec: Codec,
+  fit: Fit,
 ): VideoPlan => {
-  const kept = keptCodec(video);
-  if (kept !== undefined && bytes <= MAX_PLAYABLE_BYTES) return { kind: 'copy', codec: kept };
-
   const { cq, maxBitrate } = TARGET[codec];
-  const size = fitSize(video, MAX_SHORT_SIDE);
+  const size = fitSize(video, fit.shortSide);
   const resized = size.width !== video.width || size.height !== video.height;
+  // Never more than the source spent: at cq 32 a detailed 1.5 Mbit/s h264 short came out
+  // as 1.6 Mbit/s of h265, bigger than the file it was made from.
+  const wanted = Math.max(MIN_MAX_BITRATE, Math.min(maxBitrate, video.bitrate ?? maxBitrate));
   return {
     kind: 'encode',
     codec,
     cq,
-    // Never more than the source spent: at cq 32 a detailed 1.5 Mbit/s h264 short came out
-    // as 1.6 Mbit/s of h265, bigger than the file it was made from.
-    maxBitrate: Math.max(MIN_MAX_BITRATE, Math.min(maxBitrate, video.bitrate ?? maxBitrate)),
+    // The fit has the last word: it is what keeps a long video inside what Discord plays.
+    maxBitrate: Math.min(wanted, fit.videoBitrate),
     ...(resized ? { scale: size } : {}),
   };
 };
 
+/** What happens to the sound when nothing forces it smaller. */
 const planAudio = (audio: MediaProbe['audio']): AudioPlan => {
   if (!audio) return { kind: 'none' };
   return KEPT_AUDIO.includes(audio.codec)
@@ -279,20 +275,37 @@ const planAudio = (audio: MediaProbe['audio']): AudioPlan => {
     : { kind: 'encode', bitrate: AUDIO_BITRATE };
 };
 
+/** Bits per second `plan` spends on sound. */
+const audioBitrate = (plan: AudioPlan, audio: MediaProbe['audio']): number => {
+  if (plan.kind === 'none') return 0;
+  return plan.kind === 'encode' ? plan.bitrate : audio?.bitrate ?? ASSUMED_AUDIO_BITRATE;
+};
+
 /**
  * Pure. Decides what one ffmpeg pass has to do to the download `probe` describes.
  *
  * The aim is to not encode at all. Video that is already H.264 or H.265 in 8-bit 4:2:0 is
- * kept as it is, whatever its size and bitrate, and so is AAC or Opus audio. Anything else is
- * encoded: video to `codec` at 720p at most, audio to AAC. A download too big for Discord to
- * play is encoded as well, which is the one case where video that could be kept is not.
+ * kept as it is when the download is small enough for Discord to show promptly, and so is
+ * AAC or Opus audio. Anything else is encoded to `codec`, sized by its length so that the
+ * result fits: 720p at most, and less for a video too long for 720p to look like anything.
+ * Throws when the video is too long to fit at any size.
  */
 export const planEncode = (probe: MediaProbe, codec: Codec): EncodePlan => {
   if (!probe.video) throw new Error('The download has no video stream');
+  const videoStream = probe.video.index;
+  const audio = planAudio(probe.audio);
+
+  const kept = keptCodec(probe.video);
+  if (kept !== undefined && probe.bytes <= PROMPT_BYTES) {
+    return { videoStream, video: { kind: 'copy', codec: kept }, audio };
+  }
+
+  const wanted = audioBitrate(audio, probe.audio);
+  const fit = fitEncode(probe.durationSeconds, wanted);
   return {
-    videoStream: probe.video.index,
-    video: planVideo(probe.video, probe.bytes, codec),
-    audio: planAudio(probe.audio),
+    videoStream,
+    video: encodeVideo(probe.video, codec, fit),
+    audio: fit.audioBitrate < wanted ? { kind: 'encode', bitrate: fit.audioBitrate } : audio,
   };
 };
 
@@ -355,6 +368,32 @@ export const encodeArgs = (input: string, output: string, plan: EncodePlan): str
   // The index goes in front of the video data, so playback starts before the download ends.
   '-movflags',
   '+faststart',
+  output,
+];
+
+/**
+ * Pure. One frame of the video at `input` as a JPEG: the picture a link preview shows before
+ * anyone presses play. Taken a tenth of the way in, ten seconds at most, so it is neither
+ * the black frame a video opens on nor far from its start.
+ */
+export const posterArgs = (input: string, output: string, durationSeconds: number): string[] => [
+  ...QUIET_ARGS,
+  // Before the input, so ffmpeg seeks instead of decoding everything up to that point.
+  '-ss',
+  Math.min(durationSeconds / 10, POSTER_SECONDS).toFixed(3),
+  '-i',
+  input,
+  '-map',
+  '0:V:0',
+  '-frames:v',
+  '1',
+  '-vf',
+  `scale='min(${POSTER_WIDTH},iw)':-2`,
+  '-q:v',
+  '3',
+  // One image, not a numbered sequence.
+  '-update',
+  '1',
   output,
 ];
 
