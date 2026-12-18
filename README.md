@@ -8,11 +8,11 @@ Written in Deno with discordeno.
 /dl url:<video url> [as: link | file | gif]
 ```
 
-| Mode   | What you get                                                                                                                                                    |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `link` | The video is stored in a Cloudflare R2 bucket and the bot replies with a link to a small page there, which Discord plays inline. Default once R2 is configured. |
-| `file` | The video is uploaded to Discord as an attachment. Default while R2 is not configured.                                                                          |
-| `gif`  | A silent, looping animation (animated AVIF) uploaded as an attachment.                                                                                          |
+| Mode   | What you get                                                                                                                                                                                    |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `link` | The video is stored in a Cloudflare R2 bucket and the bot replies with a link to a small page there, which Discord plays inline. Default once R2 is configured.                                 |
+| `file` | The video is uploaded to Discord as an attachment. Default while R2 is not configured.                                                                                                          |
+| `gif`  | A silent, looping animation (animated AVIF). With R2 configured it is stored there and posted as a link, which Discord shows as the animation itself; without, it is uploaded as an attachment. |
 
 The bot is built to be fast, and the fastest encode is none. It downloads the best rendition the site has in H.264 or H.265 that Discord will show promptly (resolution first, then frame rate) and only repackages it as an mp4 that starts playing before it has finished loading. AAC and Opus audio are kept as they are too. Twelve minutes of 1080p from YouTube take about 12 seconds, nearly all of it the download.
 
@@ -30,7 +30,7 @@ There is no quality setting. The bot sizes every video so that the link it posts
 
 | Size               | What Discord does                                                                                                                                                                  |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Up to about 250 MB | Shows a player promptly. Files of 50, 100, 200 and 282 MB got one in 10 to 30 seconds; files of 300 MB and more got none within 3 minutes.                                         |
+| Up to about 250 MB | Shows a player promptly. Files of 50, 100, 200 and 282 MB got one in 10 to 30 seconds; files of 300 MB and more had none after 18 minutes.                                         |
 | Up to 500 MiB      | Plays, but the player may need a second post to appear. Discord fetches the whole file through its own proxy first, and the proxy refuses more: 523.5 MB plays, 525.9 MB does not. |
 
 Length does not matter to Discord, only size (a 4-hour, 122 MB file plays). So the bot works from the video's length:
@@ -41,6 +41,16 @@ Length does not matter to Discord, only size (a 4-hour, 122 MB file plays). So t
 - Past about 8 hours nothing fits in 500 MiB, and the bot says so instead of posting a link that cannot play. This is known from the length alone, before anything is downloaded.
 
 Nothing over 500 MiB is ever stored.
+
+### GIFs: what Discord animates
+
+Discord does not show an AVIF as it is. Its proxy converts the file to an animated WebP the first time someone looks at it, keeps only the first 2,000 frames, and gives up after about 30 seconds, which leaves a broken image. Both limits hold for a linked file exactly as for an attached one. So the bot plans every animation from the clip itself, again with no setting:
+
+- **Frame rate** answers the frame limit: the source's own, up to 60, or every second, third or nth frame of it until the whole clip fits in 2,000.
+- **Size** answers the time limit: the largest, up to 1080p and never above the source, that Discord is predicted to convert in 18 seconds.
+- A clip that would need fewer than 10 frames a second (anything over about 3 minutes 20) is refused with a message that says to share it as a video. A length the site states is checked before anything is downloaded.
+
+Five seconds of 1080p60 stay as they are. Forty seconds of it become 920x518 at 30 fps, and three minutes become 704x396 at 10 fps. Whatever the source is, the result is 8-bit BT.709, encoded on the GPU at high quality: Discord's WebP keeps no more than that.
 
 ## Quick start (upload only)
 
@@ -183,12 +193,13 @@ Manual experiments in Discord:
 | `src/format.ts`  | Time units; sizes, durations and error messages as text                 |
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                    |
+| `src/avif.ts`    | What Discord animates, and the plan and ffmpeg arguments for an AVIF    |
 | `src/budget.ts`  | The sizes Discord plays, and what a video may spend to stay inside them |
 | `src/ffmpeg.ts`  | ffprobe, encode planning, ffmpeg argument lists                         |
 | `src/media.ts`   | The download-then-encode pipeline                                       |
 | `src/memo.ts`    | Single-flight cache that de-duplicates concurrent work                  |
 | `src/r2.ts`      | R2 storage over the S3 API                                              |
-| `src/share.ts`   | Publish a video, its poster and its page, once                          |
+| `src/share.ts`   | Publish a video with its poster and page, or its animation, once        |
 | `src/pages.ts`   | The HTML page a link points at                                          |
 | `src/bot.ts`     | The `/dl` command                                                       |
 | `src/types.ts`   | Shared domain types                                                     |

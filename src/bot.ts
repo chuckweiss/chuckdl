@@ -1,6 +1,6 @@
 /**
  * The Discord side: one `/dl` slash command, answered by downloading a video and either
- * linking to it (when link sharing is set up) or attaching it.
+ * linking to it or to its animation (when link sharing is set up) or attaching it.
  *
  * The command definition, request parsing and reply text are data and plain functions;
  * `createDiscordBot` only wires discordeno's events to them.
@@ -68,7 +68,7 @@ export const MESSAGE_LIMIT = 2000;
 const MODE_LABELS: Readonly<Record<Mode, string>> = {
   link: 'Link that plays inline',
   file: 'Upload the video file',
-  gif: 'Upload as a GIF',
+  gif: 'Silent looping GIF',
 };
 
 /** Replies never ping anyone, whatever a video title says. */
@@ -248,13 +248,16 @@ const fulfil = async (
 ): Promise<InteractionCallbackData> => {
   // `parseRequest` lets `link` through only when sharing is set up.
   if (mode === 'link' && share !== undefined) {
-    const published = await share.publish(url);
+    const published = await share.video(url);
     return textMessage(linkReply(published.title, published.url));
   }
+  // The link alone: Discord shows the animation in its place, and hides a link that is the
+  // whole message.
+  if (mode === 'gif' && share !== undefined) return textMessage((await share.gif(url)).url);
 
   return await withTempDir(async (dir) => {
-    const file =
-      await (mode === 'gif' ? media.gif(url, dir) : media.video(await media.probe(url), dir));
+    const info = await media.probe(url);
+    const file = await (mode === 'gif' ? media.gif(info, dir) : media.video(info, dir));
     // Read into memory here, because the directory is gone by the time the reply is sent.
     const blob = new Blob([await Deno.readFile(file.path)]);
     return { files: [{ name: basename(file.path), blob }], allowedMentions: NO_MENTIONS };

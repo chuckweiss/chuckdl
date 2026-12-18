@@ -10,14 +10,14 @@ const YT_DLP = 'yt-dlp';
 
 /**
  * What is being fetched, which decides the rendition worth fetching. A video is chosen to fit
- * `limits`. A GIF is scaled down whatever it starts as, so it never needs more than a small one.
+ * `limits`. A GIF is short and always encoded again, so only its resolution matters.
  */
 export type Wanted =
   | Readonly<{ kind: 'video'; limits: DownloadLimits }>
   | Readonly<{ kind: 'gif' }>;
 
-/** A GIF ends up 480 high at most, so nothing above 720p is fetched for one. */
-const GIF_RESOLUTION = 720;
+/** A GIF is 1080p at most, and only a short one is that big, so nothing above it is fetched for one. */
+const GIF_RESOLUTION = 1080;
 
 /**
  * H.264 or H.265 as sites spell them (`avc1.64002A`, `h264`, `hev1.1.6.L93.B0`, `hvc1`, `H.265`).

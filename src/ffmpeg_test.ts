@@ -5,8 +5,9 @@ import {
   encodeArgs,
   type EncodePlan,
   fitSize,
-  gifArgs,
+  type FrameRate,
   type MediaProbe,
+  parseFrameRate,
   parseMediaProbe,
   planEncode,
   posterArgs,
@@ -88,6 +89,66 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
           frames: 38074,
         },
         audio: { codec: 'aac', bitrate: 386250 },
+      },
+    ],
+    [
+      'frame rate and colour tags, which an animation is planned from',
+      {
+        streams: [{
+          index: 0,
+          codec_type: 'video',
+          codec_name: 'av1',
+          width: 3840,
+          height: 2160,
+          pix_fmt: 'yuv420p10le',
+          avg_frame_rate: '60000/1001',
+          r_frame_rate: '60/1',
+          color_space: 'bt2020nc',
+          color_range: 'tv',
+          color_primaries: 'bt2020',
+          color_transfer: 'smpte2084',
+        }],
+        format: { duration: '10.0', size: '5000000' },
+      },
+      {
+        durationSeconds: 10,
+        bytes: 5000000,
+        video: {
+          index: 0,
+          codec: 'av1',
+          width: 3840,
+          height: 2160,
+          pixelFormat: 'yuv420p10le',
+          frameRate: { numerator: 60000, denominator: 1001 },
+          colour: { matrix: 'bt2020nc', range: 'tv', primaries: 'bt2020', transfer: 'smpte2084' },
+        },
+      },
+    ],
+    [
+      'no average rate: the nominal one stands in, and tags that are absent stay absent',
+      {
+        streams: [{
+          codec_type: 'video',
+          codec_name: 'h264',
+          width: 640,
+          height: 360,
+          avg_frame_rate: '0/0',
+          r_frame_rate: '25/1',
+          color_range: 'pc',
+        }],
+        format: { duration: '2.0', size: '1000' },
+      },
+      {
+        durationSeconds: 2,
+        bytes: 1000,
+        video: {
+          index: 0,
+          codec: 'h264',
+          width: 640,
+          height: 360,
+          frameRate: { numerator: 25, denominator: 1 },
+          colour: { range: 'pc' },
+        },
       },
     ],
     [
@@ -580,19 +641,22 @@ Deno.test('encodeArgs never encodes to AV1 or Opus', () => {
   }
 });
 
-Deno.test('gifArgs is the animated AVIF recipe, capped at 480 high without upscaling', () => {
-  assertEquals(gifArgs('in.mp4', 'out.avif'), [
-    ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
-    ...['-i', 'in.mp4'],
-    '-an',
-    ...['-vf', "mpdecimate,scale=-2:'min(480,ih)':flags=lanczos,setsar=1"],
-    ...['-fps_mode', 'vfr'],
-    ...['-c:v', 'libsvtav1', '-svtav1-params', 'fast-decode=2', '-preset', '8'],
-    ...['-crf', '36', '-b:v', '0'],
-    ...['-pix_fmt', 'yuv420p10le', '-profile:v', '0'],
-    ...['-loop', '0'],
-    'out.avif',
-  ]);
+Deno.test('parseFrameRate narrows ffprobe rates to lowest terms', () => {
+  const rate = (numerator: number, denominator = 1): FrameRate => ({ numerator, denominator });
+  const cases: ReadonlyArray<readonly [unknown, FrameRate | undefined]> = [
+    ['30000/1001', rate(30000, 1001)],
+    ['60/1', rate(60)],
+    ['120/2', rate(60)],
+    ['0/0', undefined],
+    ['25/0', undefined],
+    ['', undefined],
+    ['29.97', undefined],
+    [30, undefined],
+    [undefined, undefined],
+  ];
+  for (const [value, expected] of cases) {
+    assertEquals(parseFrameRate(value), expected, String(value));
+  }
 });
 
 Deno.test('describePlan fits a plan on one line', () => {

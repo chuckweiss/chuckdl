@@ -1,4 +1,4 @@
-/** Publishing videos to the store: download once, upload once, post the page. */
+/** Publishing to the store: download once, upload once, post the link. */
 
 import { HARD_LIMIT_BYTES } from './budget.ts';
 import { HOUR, megabytes, SECOND } from './format.ts';
@@ -24,17 +24,29 @@ export type VideoKeys = Readonly<{
 /** Keeps a key to characters that need no escaping in a URL path or an S3 key. */
 const safe = (text: string): string => text.replace(/[^A-Za-z0-9_-]/g, '_');
 
+type Source = Pick<VideoInfo, 'extractor' | 'id'>;
+
+/**
+ * What a video is called in the store, e.g. `youtube-dQw4w9WgXcQ`. It has to be known before
+ * anything is downloaded, so it is made of what was asked for and nothing that is only found
+ * out later, such as the codec the file ends up in.
+ */
+const nameOf = (info: Source): string => `${safe(info.extractor.toLowerCase())}-${safe(info.id)}`;
+
 /**
  * Pure. The keys a video is stored under: `video/<extractor>-<id>` for the page, and the
  * same with `.mp4` and `.jpg`, e.g. `video/youtube-dQw4w9WgXcQ.mp4`.
- *
- * They have to be known before anything is downloaded, so they are made of what was asked
- * for and nothing that is only found out later, such as the codec the file ends up in.
  */
-export const videoKeys = (info: Pick<VideoInfo, 'extractor' | 'id'>): VideoKeys => {
-  const page = `video/${safe(info.extractor.toLowerCase())}-${safe(info.id)}`;
+export const videoKeys = (info: Source): VideoKeys => {
+  const page = `video/${nameOf(info)}`;
   return { page, video: `${page}.mp4`, poster: `${page}.jpg` };
 };
+
+/**
+ * Pure. The key a video's animation is stored under, e.g. `gif/youtube-dQw4w9WgXcQ.avif`. The
+ * extension stays, because the link is the file itself and Discord shows it as a picture.
+ */
+export const gifKey = (info: Source): string => `gif/${nameOf(info)}.avif`;
 
 /**
  * What goes wrong with the store is the owner's to read in the log. The original names the
@@ -60,7 +72,7 @@ export const createShare = (deps: ShareDeps): Share => {
   const isStored = async (keys: VideoKeys): Promise<boolean> =>
     await store.has(keys.page) && await store.has(keys.video);
 
-  const upload = async (info: VideoInfo, keys: VideoKeys): Promise<string> => {
+  const uploadVideo = async (info: VideoInfo, keys: VideoKeys): Promise<string> => {
     const url = store.url(keys.page);
     if (await stored(isStored(keys))) return url;
 
@@ -93,21 +105,41 @@ export const createShare = (deps: ShareDeps): Share => {
     return url;
   };
 
-  const publishOnce = async (info: VideoInfo, keys: VideoKeys): Promise<string> => {
-    try {
-      return await upload(info, keys);
-    } catch (error) {
-      log.error(`publishing ${keys.page} from ${info.url} failed`, error);
-      throw error;
-    }
+  const uploadGif = async (info: VideoInfo, key: string): Promise<string> => {
+    const url = store.url(key);
+    if (await stored(store.has(key))) return url;
+
+    const bytes = await withTempDir(async (dir) => {
+      const gif = await media.gif(info, dir);
+      await stored(store.put(key, { path: gif.path, contentType: 'image/avif' }));
+      return gif.bytes;
+    });
+    log.info(`published ${key} (${megabytes(bytes)}) from ${info.url}`);
+    return url;
   };
 
+  /** One upload at a time for each key, and one line of log when it fails. */
+  const once = (key: string, info: VideoInfo, upload: () => Promise<string>): Promise<string> =>
+    publishes(key, async () => {
+      try {
+        return await upload();
+      } catch (error) {
+        log.error(`publishing ${key} from ${info.url} failed`, error);
+        throw error;
+      }
+    });
+
+  // Every request asks the site again: the key is made of what it answers, and so is the title.
   return {
-    publish: async (url) => {
-      // Every request asks the site again: the key is made of what it answers, and so is the title.
+    video: async (url) => {
       const info = await media.probe(url);
       const keys = videoKeys(info);
-      return { title: info.title, url: await publishes(keys.page, () => publishOnce(info, keys)) };
+      return { title: info.title, url: await once(keys.page, info, () => uploadVideo(info, keys)) };
+    },
+    gif: async (url) => {
+      const info = await media.probe(url);
+      const key = gifKey(info);
+      return { title: info.title, url: await once(key, info, () => uploadGif(info, key)) };
     },
   };
 };

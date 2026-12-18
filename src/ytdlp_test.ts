@@ -96,9 +96,9 @@ Deno.test('selectionArgs: a video wants the best H.264 or H.265 that fits, a GIF
       VIDEO,
       ['-f', VIDEO_FORMAT, '-S', 'lang,res,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2'],
     ],
-    // No `-f`: yt-dlp's default takes the best of whatever the 720 cap leaves.
-    [{ codec: 'h265' }, GIF, ['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2']],
-    [{ codec: 'h264' }, GIF, ['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2']],
+    // No `-f`: yt-dlp's default takes the best of whatever the 1080 cap leaves.
+    [{ codec: 'h265' }, GIF, ['-S', 'lang,res:1080,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2']],
+    [{ codec: 'h264' }, GIF, ['-S', 'lang,res:1080,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2']],
   ];
 
   for (const [options, wanted, expected] of cases) {

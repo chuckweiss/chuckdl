@@ -55,7 +55,7 @@ const PLAYABLE_PIXEL_FORMATS: readonly string[] = ['yuv420p', 'yuvj420p'];
  * software by itself. 4K60 AV1 down to 720p went from 283 to 409 frames a second with it.
  * Keeping the frames on the GPU for scaling was no faster (407) and fails on those sources.
  */
-const GPU_DECODE_ARGS: readonly string[] = ['-hwaccel', 'cuda'];
+export const GPU_DECODE_ARGS: readonly string[] = ['-hwaccel', 'cuda'];
 
 /**
  * What the encoder is fed. NVENC takes both as they are, and GPU-decoded frames arrive as
@@ -63,9 +63,6 @@ const GPU_DECODE_ARGS: readonly string[] = ['-hwaccel', 'cuda'];
  * forcing yuv420p.
  */
 const ENCODER_INPUT_FORMAT = 'format=nv12|yuv420p';
-
-/** Height of the animated AVIF. Shorter sources keep their own height. */
-const GIF_HEIGHT = 480;
 
 /**
  * Under the ceiling an encode gets. The ceiling follows the source down, and a still picture
@@ -85,9 +82,26 @@ const PROBE_TIMEOUT = MINUTE;
 /** NVENC runs many times faster than real time; a pass still going after this is stuck. */
 const ENCODE_TIMEOUT = 30 * MINUTE;
 
-const QUIET_ARGS: readonly string[] = ['-hide_banner', '-loglevel', 'error', '-nostats', '-y'];
+export const QUIET_ARGS: readonly string[] = [
+  '-hide_banner',
+  '-loglevel',
+  'error',
+  '-nostats',
+  '-y',
+];
 
 export type Size = Readonly<{ width: number; height: number }>;
+
+/** A frame rate as ffprobe gives it, e.g. 30000/1001, so it can be kept exactly. */
+export type FrameRate = Readonly<{ numerator: number; denominator: number }>;
+
+/** Colour tags as ffprobe prints them. What the file does not say is absent. */
+export type Colour = Readonly<{
+  matrix?: string;
+  range?: string;
+  primaries?: string;
+  transfer?: string;
+}>;
 
 export type MediaProbe = Readonly<{
   durationSeconds: number;
@@ -103,6 +117,9 @@ export type MediaProbe = Readonly<{
     /** The stream's own bitrate, or the whole file's when the container does not say. */
     bitrate?: number;
     frames?: number;
+    /** The average rate, so variable-rate phone video is counted by the frames it really has. */
+    frameRate?: FrameRate;
+    colour?: Colour;
   }>;
   audio?: Readonly<{ codec: string; bitrate?: number }>;
 }>;
@@ -141,6 +158,33 @@ const numeric = (value: unknown): number | undefined => {
 
 const amount = (value: unknown): number | undefined => positive(numeric(value));
 
+const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+
+/** Pure. A frame rate in lowest terms, so equal rates are equal values. */
+export const lowestTerms = (numerator: number, denominator: number): FrameRate => {
+  const divisor = gcd(numerator, denominator);
+  return { numerator: numerator / divisor, denominator: denominator / divisor };
+};
+
+/** Pure. ffprobe's `avg_frame_rate` or `r_frame_rate` (`30000/1001`), or nothing when it is `0/0` or junk. */
+export const parseFrameRate = (value: unknown): FrameRate | undefined => {
+  const match = /^(\d+)\/(\d+)$/.exec(text(value) ?? '');
+  const numerator = positive(Number(match?.[1]));
+  const denominator = positive(Number(match?.[2]));
+  return numerator && denominator ? lowestTerms(numerator, denominator) : undefined;
+};
+
+/** The colour tags a stream carries, under our names. ffprobe leaves out the ones it does not know. */
+const colourOf = (stream: Record<string, unknown>): Colour => {
+  const tags = {
+    matrix: text(stream.color_space),
+    range: text(stream.color_range),
+    primaries: text(stream.color_primaries),
+    transfer: text(stream.color_transfer),
+  };
+  return Object.fromEntries(Object.entries(tags).filter(([, value]) => value !== undefined));
+};
+
 /** Cover art is a video stream too, as far as the container is concerned. */
 const isVideo = (stream: Record<string, unknown>): boolean =>
   stream.codec_type === 'video' &&
@@ -167,6 +211,8 @@ const videoOf = (
   const pixelFormat = text(stream.pix_fmt);
   const bitrate = amount(stream.bit_rate) ?? amount(format.bit_rate);
   const frames = amount(stream.nb_frames);
+  const frameRate = parseFrameRate(stream.avg_frame_rate) ?? parseFrameRate(stream.r_frame_rate);
+  const colour = colourOf(stream);
   return {
     index: numeric(stream.index) ?? position,
     codec: text(stream.codec_name) ?? 'unknown',
@@ -175,6 +221,8 @@ const videoOf = (
     ...(pixelFormat === undefined ? {} : { pixelFormat }),
     ...(bitrate === undefined ? {} : { bitrate }),
     ...(frames === undefined ? {} : { frames }),
+    ...(frameRate === undefined ? {} : { frameRate }),
+    ...(Object.keys(colour).length === 0 ? {} : { colour }),
   };
 };
 
@@ -225,7 +273,8 @@ export const probeArgs = (path: string): string[] => [
   '-show_entries',
   [
     'format=duration,size,bit_rate',
-    'stream=index,codec_type,codec_name,width,height,pix_fmt,bit_rate,nb_frames',
+    'stream=index,codec_type,codec_name,width,height,pix_fmt,bit_rate,nb_frames,' +
+    'avg_frame_rate,r_frame_rate,color_space,color_range,color_primaries,color_transfer',
     'stream_disposition=attached_pic',
     'stream_side_data=rotation',
   ].join(':'),
@@ -397,40 +446,6 @@ export const posterArgs = (input: string, output: string, durationSeconds: numbe
   output,
 ];
 
-/**
- * Pure. A silent, looping animated AVIF.
- *
- * `mpdecimate` drops frames that repeat the one before and `-fps_mode vfr` keeps the
- * remaining frames at their original times, so still passages cost nothing.
- */
-export const gifArgs = (input: string, output: string): string[] => [
-  ...QUIET_ARGS,
-  '-i',
-  input,
-  '-an',
-  '-vf',
-  `mpdecimate,scale=-2:'min(${GIF_HEIGHT},ih)':flags=lanczos,setsar=1`,
-  '-fps_mode',
-  'vfr',
-  '-c:v',
-  'libsvtav1',
-  '-svtav1-params',
-  'fast-decode=2',
-  '-preset',
-  '8',
-  '-crf',
-  '36',
-  '-b:v',
-  '0',
-  '-pix_fmt',
-  'yuv420p10le',
-  '-profile:v',
-  '0',
-  '-loop',
-  '0',
-  output,
-];
-
 /** Pure. A plan as one line of log. */
 export const describePlan = (plan: EncodePlan): string => {
   const kbit = (bitrate: number): string => `${Math.round(bitrate / 1000)}k`;
@@ -445,7 +460,7 @@ export const describePlan = (plan: EncodePlan): string => {
   return `video: ${videoPart}, audio: ${audioPart}`;
 };
 
-/** One ffmpeg pass. `args` come from `encodeArgs` or `gifArgs`. */
+/** One ffmpeg pass. `args` come from `encodeArgs`, `posterArgs` or `avifArgs`. */
 export const ffmpeg = async (args: readonly string[]): Promise<void> => {
   await run(FFMPEG, args, { timeoutMs: ENCODE_TIMEOUT });
 };

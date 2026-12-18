@@ -2,12 +2,12 @@
 
 import { basename, extname, join } from '@std/path';
 import type { Logger, Media, MediaOptions } from './types.ts';
+import { avifArgs, avifSource, checkAvifLength, describeAvifPlan, planAvif } from './avif.ts';
 import { downloadLimits } from './budget.ts';
 import {
   describePlan,
   encodeArgs,
   ffmpeg,
-  gifArgs,
   type MediaProbe,
   planEncode,
   posterArgs,
@@ -99,11 +99,15 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
       return { path: output, bytes };
     },
 
-    gif: (url, dir) =>
+    gif: (info, dir) =>
       limit(async () => {
-        const source = await fetchSource(url, dir, { kind: 'gif' });
+        // Before the download, like a video's limits: a clip too long to animate costs nothing.
+        checkAvifLength(info.durationSeconds);
+        const source = await fetchSource(info.url, dir, { kind: 'gif' });
+        const plan = planAvif(avifSource(source.probe));
+        log.info(`plan for ${basename(source.path)}: ${describeAvifPlan(plan)}`);
         const output = outputPath(dir, source.path, 'avif');
-        const { bytes } = await produce(output, gifArgs(source.path, output));
+        const { bytes } = await produce(output, avifArgs(source.path, output, plan));
         return { path: output, bytes };
       }),
   };

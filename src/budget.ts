@@ -8,8 +8,8 @@ import { megabytes } from './format.ts';
 /**
  * The size up to which Discord shows a player promptly. Discord does not play a link itself:
  * its media proxy fetches the whole file first. Posted once each, fresh files of 50, 100, 200
- * and 282 MB got a player in 10 to 30 s; files of 300, 400, 430, 480 and 500 MB got none
- * within 3 minutes. 250 MB leaves a margin under the largest that worked.
+ * and 282 MB got a player in 10 to 30 s; files of 300, 400 and 500 MB had none after
+ * 18 minutes. 250 MB leaves a margin under the largest that worked.
  */
 export const PROMPT_BYTES = 250_000_000;
 

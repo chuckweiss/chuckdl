@@ -244,7 +244,8 @@ const fakeMedia = (bytes: number): Media => ({
 });
 
 const fakeShare: Share = {
-  publish: () => Promise.resolve({ title: 'Cat', url: 'https://v.example.com/video/x-a' }),
+  video: () => Promise.resolve({ title: 'Cat', url: 'https://v.example.com/video/x-a' }),
+  gif: () => Promise.resolve({ title: 'Cat', url: 'https://v.example.com/gif/x-a.avif' }),
 };
 
 const deps = (recorded: Recorded, media: Media, share?: Share): BotDeps => ({
@@ -267,6 +268,37 @@ Deno.test('answerDl: link mode replies with the masked link', async () => {
   assertEquals(recorded.edits[0]?.content, '[Cat](https://v.example.com/video/x-a)');
   assertEquals(recorded.edits[0]?.allowedMentions, { parse: [] });
   assertEquals(recorded.errors, []);
+});
+
+Deno.test('answerDl: gif mode posts the link alone when there is a store', async () => {
+  const recorded = fresh();
+  await answerDl(
+    deps(recorded, fakeMedia(1), fakeShare),
+    fakeResponder(recorded),
+    dl('https://x.com/a', 'gif'),
+  );
+  assertEquals(recorded.calls, ['defer', 'edit']);
+  assertEquals(recorded.edits[0]?.content, 'https://v.example.com/gif/x-a.avif');
+  assertEquals(recorded.edits[0]?.files, undefined);
+  assertEquals(recorded.edits[0]?.allowedMentions, { parse: [] });
+  assertEquals(recorded.errors, []);
+});
+
+Deno.test('answerDl: gif mode attaches the animation when there is no store', async () => {
+  const recorded = fresh();
+  const media: Media = {
+    ...fakeMedia(1),
+    gif: async (info, dir) => {
+      const path = join(dir, `${info.extractor}-${info.id}.avif`);
+      await Deno.writeFile(path, new Uint8Array(3));
+      return { path, bytes: 3 };
+    },
+  };
+  await answerDl(deps(recorded, media), fakeResponder(recorded), dl('https://x.com/a', 'gif'));
+  assertEquals(recorded.calls, ['defer', 'edit']);
+  const [file] = recorded.edits[0]?.files ?? [];
+  assertEquals(file?.name, 'x-a.avif');
+  assertEquals(file?.blob.size, 3);
 });
 
 Deno.test('answerDl: file mode attaches the downloaded file', async () => {

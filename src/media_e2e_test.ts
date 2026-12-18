@@ -167,13 +167,14 @@ for (const codec of ['h265', 'h264'] as const) {
 }
 
 Deno.test({
-  name: 'e2e: gif becomes a silent animated AVIF no taller than 480',
+  name: 'e2e: gif becomes a silent animated AVIF within what Discord animates',
   ignore,
   fn: () =>
     withTempDir(async (dir) => {
       const { log, lines } = recorder();
 
-      const file = await createMedia({ codec: 'h265' }, log).gif(url, dir);
+      const media = createMedia({ codec: 'h265' }, log);
+      const file = await media.gif(await media.probe(url), dir);
 
       assertEquals(dirname(file.path), dir);
       assertEquals(extname(file.path), '.avif');
@@ -181,10 +182,14 @@ Deno.test({
       const probe = await probeFile(file.path);
       assert(probe.video);
       assertEquals(probe.video.codec, 'av1');
-      assertEquals(probe.video.pixelFormat, 'yuv420p10le');
-      assertLessOrEqual(probe.video.height, 480);
-      assert((probe.video.frames ?? 0) > 1, 'an animation has more than one frame');
+      assertEquals(probe.video.pixelFormat, 'yuv420p');
+      assertEquals(probe.video.colour?.matrix, 'bt709');
+      assertLessOrEqual(Math.min(probe.video.width, probe.video.height), 1080);
+      const frames = probe.video.frames ?? 0;
+      assert(frames > 1, 'an animation has more than one frame');
+      assertLessOrEqual(frames, 2000);
       assertEquals(probe.audio, undefined);
-      assertEquals(lines.length, 2, lines.join('\n'));
+      // One line each for the download, the plan and the result.
+      assertEquals(lines.length, 3, lines.join('\n'));
     }),
 });

@@ -60,8 +60,11 @@ export type Media = Readonly<{
   video: (info: VideoInfo, dir: string) => Promise<VideoFile>;
   /** One frame of `video` as a JPEG in `dir`, for a link preview. */
   poster: (video: VideoFile, dir: string) => Promise<MediaFile>;
-  /** Downloads `url` into `dir` as a silent, looping animation. */
-  gif: (url: string, dir: string) => Promise<MediaFile>;
+  /**
+   * Downloads the video into `dir` as a silent, looping animated AVIF, as large and as smooth
+   * as Discord will animate. Throws for a clip too long to animate whole.
+   */
+  gif: (info: VideoInfo, dir: string) => Promise<MediaFile>;
 }>;
 
 /** Something to store: a file on disk or a piece of text, and what it is served as. */
@@ -77,20 +80,25 @@ export type Store = Readonly<{
   url: (key: string) => string;
 }>;
 
-/** A video in the store. */
+/** Something in the store, ready to post. */
 export type Published = Readonly<{
   title: string;
-  /** The page to post: Discord plays the video from it, and a browser shows it with a download link. */
+  /** The link to post, which Discord shows inline. */
   url: string;
 }>;
 
-/** Publishing videos to the store. */
+/**
+ * Publishing to the store, so that what gets posted is a link and nothing depends on how much
+ * Discord lets a bot upload. Concurrent calls for the same video share one download.
+ */
 export type Share = Readonly<{
   /**
-   * Makes sure the video at `url`, its poster and its page are in the store.
-   * Concurrent calls for the same video share one download.
+   * Makes sure the video at `url`, its poster and its page are in the store. The link is the
+   * page: Discord plays the video from it, and a browser shows it with a download link.
    */
-  publish: (url: string) => Promise<Published>;
+  video: (url: string) => Promise<Published>;
+  /** Makes sure the animation of the video at `url` is in the store. The link is the AVIF itself. */
+  gif: (url: string) => Promise<Published>;
 }>;
 
 export type Logger = Readonly<{
