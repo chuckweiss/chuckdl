@@ -1,0 +1,206 @@
+import { assertEquals, assertThrows } from '@std/assert';
+import type { MediaOptions, VideoInfo } from './types.ts';
+import {
+  downloadArgs,
+  parseDownloadOutput,
+  parseProbeOutput,
+  parseVideoInfo,
+  probeArgs,
+  selectionArgs,
+} from './ytdlp.ts';
+
+const H265: MediaOptions = { codec: 'h265', quality: 'low' };
+const URL_OK = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
+
+/** Everything a Discord user could type that must never reach yt-dlp. */
+const REFUSED_URLS: readonly string[] = [
+  '',
+  '--exec=calc.exe',
+  '-o',
+  '--config-locations=//evil/share/yt-dlp.conf',
+  'youtube.com/watch?v=jNQXAC9IVRw',
+  'file:///C:/Windows/win.ini',
+  'ftp://example.com/video.mp4',
+  'javascript:alert(1)',
+  'ytsearch:cats',
+  'C:\\Users\\someone\\video.mp4',
+];
+
+Deno.test('selectionArgs asks for the codec and passes cookies only when configured', () => {
+  const common = ['--use-extractors', 'default,-generic', '--no-playlist', '--playlist-items', '1'];
+  const cases: ReadonlyArray<readonly [MediaOptions, string[]]> = [
+    [
+      { codec: 'h264', quality: 'low' },
+      ['-S', 'res:720,vcodec:h264,acodec:aac', ...common],
+    ],
+    [
+      { codec: 'h265', quality: 'low' },
+      ['-S', 'res:720,vcodec:h265,acodec:aac', ...common],
+    ],
+    [
+      { codec: 'h265', quality: 'low', cookiesFromBrowser: 'firefox' },
+      ['-S', 'res:720,vcodec:h265,acodec:aac', ...common, '--cookies-from-browser', 'firefox'],
+    ],
+    [
+      { codec: 'h264', quality: 'low', cookiesFromBrowser: '' },
+      ['-S', 'res:720,vcodec:h264,acodec:aac', ...common],
+    ],
+  ];
+
+  for (const [options, expected] of cases) assertEquals(selectionArgs(options), expected);
+});
+
+Deno.test('probeArgs prints JSON and puts the url last, behind --', () => {
+  const args = probeArgs(URL_OK, H265);
+
+  assertEquals(args.slice(-3), ['-j', '--', URL_OK]);
+  assertEquals(args.includes('--ignore-config'), true);
+  assertEquals(args.includes('--no-cache-dir'), true);
+  assertEquals(args.includes('--no-progress'), true);
+  assertEquals(args.slice(args.indexOf('--match-filters'), args.indexOf('--match-filters') + 2), [
+    '--match-filters',
+    '!is_live',
+  ]);
+  // Same selection as the download, so the probed size is the downloaded size.
+  assertEquals(selectionArgs(H265).every((arg) => args.includes(arg)), true);
+});
+
+Deno.test('downloadArgs keeps every file in the given directory and puts the url last, behind --', () => {
+  const dir = 'C:\\Temp\\chuckdl_abc\\source';
+  const args = downloadArgs(URL_OK, dir, { ...H265, cookiesFromBrowser: 'firefox' });
+  const valueOf = (flag: string): string | undefined => args[args.indexOf(flag) + 1];
+
+  assertEquals(args.slice(-2), ['--', URL_OK]);
+  assertEquals(args.indexOf('--'), args.length - 2);
+  assertEquals(valueOf('-P'), dir);
+  assertEquals(valueOf('-o'), '%(extractor)s-%(id)s.%(ext)s');
+  assertEquals(valueOf('--merge-output-format'), 'mp4');
+  assertEquals(valueOf('--print'), 'after_move:%(filepath)j');
+  assertEquals(valueOf('--cookies-from-browser'), 'firefox');
+  for (const flag of ['--no-simulate', '--restrict-filenames', '--no-cache-dir', '--no-progress']) {
+    assertEquals(args.includes(flag), true, flag);
+  }
+});
+
+Deno.test('urls that are not http(s) are refused before any arguments exist', () => {
+  for (const url of REFUSED_URLS) {
+    assertThrows(() => probeArgs(url, H265), Error, 'Not an http(s) URL', url);
+    assertThrows(() => downloadArgs(url, 'dir', H265), Error, 'Not an http(s) URL', url);
+  }
+  for (const url of ['http://example.com/v', 'https://example.com/v?x=--exec', 'HTTPS://X.COM/a']) {
+    assertEquals(probeArgs(url, H265).slice(-2), ['--', url]);
+  }
+});
+
+Deno.test('parseVideoInfo narrows yt-dlp JSON to the fields we use', () => {
+  const cases: ReadonlyArray<readonly [string, unknown, VideoInfo]> = [
+    [
+      'everything present',
+      {
+        extractor: 'youtube',
+        id: 'jNQXAC9IVRw',
+        title: 'Me at the zoo',
+        thumbnail: 'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg',
+        width: 320,
+        height: 240,
+        duration: 19,
+        formats: [{ format_id: '18' }],
+      },
+      {
+        url: URL_OK,
+        extractor: 'youtube',
+        id: 'jNQXAC9IVRw',
+        title: 'Me at the zoo',
+        thumbnail: 'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg',
+        width: 320,
+        height: 240,
+        durationSeconds: 19,
+      },
+    ],
+    [
+      'only what is required: the title falls back to the id',
+      { extractor: 'twitter', id: '123' },
+      { url: URL_OK, extractor: 'twitter', id: '123', title: '123' },
+    ],
+    [
+      'wrong types and nonsense values are dropped, not passed on',
+      {
+        extractor: 'vimeo',
+        id: '9',
+        title: '',
+        thumbnail: 'javascript:alert(1)',
+        width: '1280',
+        height: null,
+        duration: -1,
+      },
+      { url: URL_OK, extractor: 'vimeo', id: '9', title: '9' },
+    ],
+    [
+      'fractional durations survive',
+      {
+        extractor: 'reddit',
+        id: 'abc',
+        title: 'clip 🎉',
+        duration: 12.5,
+        width: 720,
+        height: 1280,
+      },
+      {
+        url: URL_OK,
+        extractor: 'reddit',
+        id: 'abc',
+        title: 'clip 🎉',
+        width: 720,
+        height: 1280,
+        durationSeconds: 12.5,
+      },
+    ],
+  ];
+
+  for (const [name, json, expected] of cases) {
+    assertEquals(parseVideoInfo(URL_OK, json), expected, name);
+  }
+});
+
+Deno.test('parseVideoInfo refuses JSON that does not identify a video', () => {
+  const cases: readonly unknown[] = [
+    null,
+    undefined,
+    'youtube',
+    42,
+    [],
+    {},
+    { extractor: 'youtube' },
+    { id: 'abc' },
+    { extractor: '', id: 'abc' },
+    { extractor: 'youtube', id: 7 },
+  ];
+
+  for (const json of cases) {
+    assertThrows(
+      () => parseVideoInfo(URL_OK, json),
+      Error,
+      `yt-dlp did not identify a video at ${URL_OK}`,
+    );
+  }
+});
+
+Deno.test('parseProbeOutput reads the first video and explains an empty answer', () => {
+  const first = JSON.stringify({ extractor: 'youtube', id: 'a', title: 'A' });
+  const second = JSON.stringify({ extractor: 'youtube', id: 'b', title: 'B' });
+
+  assertEquals(parseProbeOutput(URL_OK, `${first}\n${second}`).id, 'a');
+  assertThrows(() => parseProbeOutput(URL_OK, ''), Error, 'live streams are skipped');
+});
+
+Deno.test('parseDownloadOutput decodes the printed path', () => {
+  const path = 'C:\\Users\\Zoë\\Temp\\chuckdl_1\\source\\youtube--62C9R_41Sc.mp4';
+  // What yt-dlp prints for `%(filepath)j`: JSON, escaped down to ASCII.
+  const printed =
+    '"C:\\\\Users\\\\Zo\\u00eb\\\\Temp\\\\chuckdl_1\\\\source\\\\youtube--62C9R_41Sc.mp4"';
+
+  assertEquals(parseDownloadOutput(URL_OK, printed), path);
+  assertThrows(() => parseDownloadOutput(URL_OK, ''), Error, 'Nothing was downloaded');
+  assertThrows(() => parseDownloadOutput(URL_OK, 'null'), Error, 'did not say where');
+  assertThrows(() => parseDownloadOutput(URL_OK, '""'), Error, 'did not say where');
+});

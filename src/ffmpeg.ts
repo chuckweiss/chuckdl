@@ -1,0 +1,354 @@
+/** ffprobe and ffmpeg: what a file is, what to do with it, and the arguments that do it. */
+
+import type { Codec, Quality } from './types.ts';
+import { run } from './process.ts';
+
+const FFMPEG = 'ffmpeg';
+const FFPROBE = 'ffprobe';
+
+type Tier = Readonly<{
+  /** Cap on the smaller dimension, so portrait video is capped by its width. */
+  maxShortSide: number;
+  video: Readonly<Record<Codec, Readonly<{ cq: number; maxBitrate: number }>>>;
+  audio: Readonly<{ bitrate: number; copyUpTo: number }>;
+}>;
+
+/** One row per quality tier. Bitrates are in bits per second. */
+const TIERS: Readonly<Record<Quality, Tier>> = {
+  low: {
+    // The same cap yt-dlp is asked for, so most downloads need no scaling.
+    maxShortSide: 720,
+    video: {
+      // cq 32: 1.0-1.4 Mbit/s at VMAF 91-93 on ordinary 720p60, about 40% under the h264 it came from.
+      // 2 Mbit/s: a rally onboard wants 3.4 Mbit/s at cq 32 and still scores VMAF 87 held to this.
+      h265: { cq: 32, maxBitrate: 2_000_000 },
+      // The same cq scores the same as h265 for about 20% more bits, hence the higher ceiling.
+      h264: { cq: 32, maxBitrate: 2_500_000 },
+    },
+    // 96k is plenty for stereo AAC-LC. Web AAC is 128k nominal and not worth a second lossy pass
+    // to save 32k, while a 384k 5.1 track is, so anything up to 160k is copied.
+    audio: { bitrate: 96_000, copyUpTo: 160_000 },
+  },
+};
+
+/** p7 scored within 0.3 VMAF of p5 at the same size and took 2.3 times as long. */
+const NVENC_PRESET = 'p5';
+
+/** Rate-control window. Two seconds held a 60 s clip to 2017 kbit/s against a 2000 kbit/s ceiling. */
+const VBV_SECONDS = 2;
+
+const ENCODER: Readonly<Record<Codec, string>> = { h264: 'h264_nvenc', h265: 'hevc_nvenc' };
+
+/** The profiles every Discord client and iPhone decodes: 8-bit 4:2:0. */
+const PROFILE: Readonly<Record<Codec, string>> = { h264: 'high', h265: 'main' };
+
+/** ffprobe's name for each codec. */
+const PROBED_CODEC: Readonly<Record<Codec, string>> = { h264: 'h264', h265: 'hevc' };
+
+/** 8-bit 4:2:0. Anything else (10-bit, 4:4:4) is re-encoded even when the codec matches. */
+const PLAYABLE_PIXEL_FORMATS: readonly string[] = ['yuv420p', 'yuvj420p'];
+
+/** Height of the animated AVIF. Shorter sources keep their own height. */
+const GIF_HEIGHT = 480;
+
+const QUIET_ARGS: readonly string[] = ['-hide_banner', '-loglevel', 'error', '-nostats', '-y'];
+
+export type Size = Readonly<{ width: number; height: number }>;
+
+export type MediaProbe = Readonly<{
+  durationSeconds: number;
+  bytes: number;
+  /** Width and height are as displayed, i.e. after any rotation the container asks for. */
+  video?: Readonly<{
+    codec: string;
+    width: number;
+    height: number;
+    pixelFormat?: string;
+    /** The stream's own bitrate, or the whole file's when the container does not say. */
+    bitrate?: number;
+    frames?: number;
+  }>;
+  audio?: Readonly<{ codec: string; bitrate?: number }>;
+}>;
+
+export type VideoPlan =
+  | Readonly<{ kind: 'copy'; codec: Codec }>
+  | Readonly<{
+    kind: 'encode';
+    codec: Codec;
+    /** NVENC constant-quality target: lower is better and bigger. */
+    cq: number;
+    /** Ceiling the quality target is not allowed to exceed, in bits per second. */
+    maxBitrate: number;
+    /** Present only when the picture has to change size. */
+    scale?: Size;
+  }>;
+
+export type AudioPlan =
+  | Readonly<{ kind: 'none' }>
+  | Readonly<{ kind: 'copy' }>
+  | Readonly<{ kind: 'encode'; bitrate: number }>;
+
+/** What one ffmpeg pass does to each stream. */
+export type EncodePlan = Readonly<{ video: VideoPlan; audio: AudioPlan }>;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** ffprobe prints most numbers as strings. */
+const numeric = (value: unknown): number | undefined => {
+  const parsed = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
+};
+
+const positive = (value: unknown): number | undefined => {
+  const parsed = numeric(value);
+  return parsed !== undefined && parsed > 0 ? parsed : undefined;
+};
+
+const text = (value: unknown): string | undefined =>
+  typeof value === 'string' && value !== '' ? value : undefined;
+
+/** Drops absent values, so optional fields are missing rather than present and `undefined`. */
+const compact = <T extends Record<string, unknown>>(record: T): T =>
+  Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)) as T;
+
+/** Cover art is a video stream too, as far as the container is concerned. */
+const isVideo = (stream: Record<string, unknown>): boolean =>
+  stream.codec_type === 'video' &&
+  !(isRecord(stream.disposition) && numeric(stream.disposition.attached_pic) === 1);
+
+/** Phone footage is often stored sideways with a rotation flag, which ffmpeg applies when it decodes. */
+const isSideways = (stream: Record<string, unknown>): boolean => {
+  const sideData = Array.isArray(stream.side_data_list) ? stream.side_data_list : [];
+  return sideData.filter(isRecord).some((entry) =>
+    Math.abs(numeric(entry.rotation) ?? 0) % 180 === 90
+  );
+};
+
+const even = (value: number): number => Math.max(2, Math.floor(value / 2) * 2);
+
+/** Pure. `size` with its smaller dimension brought down to `maxShortSide`, never up, both dimensions even. */
+export const fitSize = (size: Size, maxShortSide: number): Size => {
+  const shortSide = Math.min(size.width, size.height);
+  // Multiplying before dividing keeps exact ratios exact: 1920 * 720 / 1080 is 1280, not 1279.99.
+  const fit = (side: number): number =>
+    shortSide > maxShortSide ? Math.round(side * maxShortSide / shortSide) : side;
+  return { width: even(fit(size.width)), height: even(fit(size.height)) };
+};
+
+/** Pure. Narrows `ffprobe -of json` output to the first real video stream and the first audio stream. */
+export const parseMediaProbe = (json: unknown): MediaProbe => {
+  const root = isRecord(json) ? json : {};
+  const format = isRecord(root.format) ? root.format : {};
+  const streams = Array.isArray(root.streams) ? root.streams.filter(isRecord) : [];
+  const videos = streams.filter(isVideo);
+  // An animated AVIF leads with its first frame as a stream of its own; the animation follows it.
+  const video = videos.find((stream) => numeric(stream.nb_frames) !== 1) ?? videos[0];
+  const audio = streams.find((stream) => stream.codec_type === 'audio');
+
+  const codedWidth = positive(video?.width);
+  const codedHeight = positive(video?.height);
+  const sideways = video !== undefined && isSideways(video);
+
+  return compact({
+    durationSeconds: positive(format.duration) ?? 0,
+    bytes: positive(format.size) ?? 0,
+    video: video && codedWidth && codedHeight
+      ? compact({
+        codec: text(video.codec_name) ?? 'unknown',
+        width: sideways ? codedHeight : codedWidth,
+        height: sideways ? codedWidth : codedHeight,
+        pixelFormat: text(video.pix_fmt),
+        bitrate: positive(video.bit_rate) ?? positive(format.bit_rate),
+        frames: positive(video.nb_frames),
+      })
+      : undefined,
+    audio: audio
+      ? compact({ codec: text(audio.codec_name) ?? 'unknown', bitrate: positive(audio.bit_rate) })
+      : undefined,
+  });
+};
+
+/** Pure. */
+export const probeArgs = (path: string): string[] => [
+  '-v',
+  'error',
+  '-show_entries',
+  [
+    'format=duration,size,bit_rate',
+    'stream=codec_type,codec_name,width,height,pix_fmt,bit_rate,nb_frames',
+    'stream_disposition=attached_pic',
+    'stream_side_data=rotation',
+  ].join(':'),
+  '-of',
+  'json',
+  path,
+];
+
+/** What ffprobe says about the file at `path`. */
+export const probeFile = async (path: string): Promise<MediaProbe> =>
+  parseMediaProbe(JSON.parse(await run(FFPROBE, probeArgs(path))));
+
+const planVideo = (
+  video: NonNullable<MediaProbe['video']>,
+  codec: Codec,
+  tier: Tier,
+): VideoPlan => {
+  const { cq, maxBitrate } = tier.video[codec];
+  const compliant = video.codec === PROBED_CODEC[codec] &&
+    Math.min(video.width, video.height) <= tier.maxShortSide &&
+    PLAYABLE_PIXEL_FORMATS.includes(video.pixelFormat ?? '') &&
+    video.bitrate !== undefined && video.bitrate <= maxBitrate;
+  if (compliant) return { kind: 'copy', codec };
+
+  const size = fitSize(video, tier.maxShortSide);
+  const resized = size.width !== video.width || size.height !== video.height;
+  return {
+    kind: 'encode',
+    codec,
+    cq,
+    // Never more than the source spent: at cq 32 a detailed 1.5 Mbit/s h264 short came out
+    // as 1.6 Mbit/s of h265, bigger than the file it was made from.
+    maxBitrate: Math.min(maxBitrate, video.bitrate ?? maxBitrate),
+    ...(resized ? { scale: size } : {}),
+  };
+};
+
+const planAudio = (audio: MediaProbe['audio'], tier: Tier): AudioPlan => {
+  if (!audio) return { kind: 'none' };
+  // An AAC track whose bitrate the container does not state is copied: nothing says it is too big.
+  const copyable = audio.codec === 'aac' && (audio.bitrate ?? 0) <= tier.audio.copyUpTo;
+  return copyable ? { kind: 'copy' } : { kind: 'encode', bitrate: tier.audio.bitrate };
+};
+
+/**
+ * Pure. Decides what one ffmpeg pass has to do to `probe` to make it a `target` video.
+ *
+ * The video is copied only when it is already in the target codec, within the tier's
+ * resolution cap and bitrate ceiling, and 8-bit 4:2:0. Audio is copied when it is AAC
+ * at a bitrate the tier can live with.
+ */
+export const planEncode = (
+  probe: MediaProbe,
+  target: Readonly<{ codec: Codec; quality: Quality }>,
+): EncodePlan => {
+  if (!probe.video) throw new Error('The download has no video stream');
+  const tier = TIERS[target.quality];
+  return {
+    video: planVideo(probe.video, target.codec, tier),
+    audio: planAudio(probe.audio, tier),
+  };
+};
+
+/** Apple devices refuse HEVC in mp4 unless it is tagged `hvc1`; ffmpeg's default is `hev1`. */
+const tagArgs = (codec: Codec): string[] => codec === 'h265' ? ['-tag:v', 'hvc1'] : [];
+
+const videoArgs = (plan: VideoPlan): string[] => {
+  if (plan.kind === 'copy') return ['-c:v', 'copy', ...tagArgs(plan.codec)];
+  return [
+    ...(plan.scale ? ['-vf', `scale=${plan.scale.width}:${plan.scale.height}:flags=lanczos`] : []),
+    '-c:v',
+    ENCODER[plan.codec],
+    '-preset',
+    NVENC_PRESET,
+    '-rc',
+    'vbr',
+    '-cq',
+    String(plan.cq),
+    // No average to aim for: quality decides the bitrate until it reaches the ceiling.
+    '-b:v',
+    '0',
+    '-maxrate',
+    String(plan.maxBitrate),
+    '-bufsize',
+    String(plan.maxBitrate * VBV_SECONDS),
+    '-profile:v',
+    PROFILE[plan.codec],
+    '-pix_fmt',
+    'yuv420p',
+    ...tagArgs(plan.codec),
+  ];
+};
+
+const audioArgs = (plan: AudioPlan): string[] => {
+  if (plan.kind === 'none') return ['-an'];
+  if (plan.kind === 'copy') return ['-map', '0:a:0', '-c:a', 'copy'];
+  // ffmpeg's `aac` encoder is AAC-LC. Two channels, because 5.1 costs bits nobody hears in Discord.
+  return ['-map', '0:a:0', '-c:a', 'aac', '-b:a', String(plan.bitrate), '-ac', '2'];
+};
+
+/** Pure. One ffmpeg pass from `input` to a faststart mp4 at `output`. */
+export const encodeArgs = (input: string, output: string, plan: EncodePlan): string[] => [
+  ...QUIET_ARGS,
+  '-i',
+  input,
+  // `V` is video that is not cover art.
+  '-map',
+  '0:V:0',
+  ...videoArgs(plan.video),
+  ...audioArgs(plan.audio),
+  '-sn',
+  '-dn',
+  '-map_metadata',
+  '-1',
+  '-map_chapters',
+  '-1',
+  // The index goes in front of the video data, so playback starts before the download ends.
+  '-movflags',
+  '+faststart',
+  output,
+];
+
+/**
+ * Pure. A silent, looping animated AVIF.
+ *
+ * `mpdecimate` drops frames that repeat the one before and `-fps_mode vfr` keeps the
+ * remaining frames at their original times, so still passages cost nothing.
+ */
+export const gifArgs = (input: string, output: string): string[] => [
+  ...QUIET_ARGS,
+  '-i',
+  input,
+  '-an',
+  '-vf',
+  `mpdecimate,scale=-2:'min(${GIF_HEIGHT},ih)':flags=lanczos,setsar=1`,
+  '-fps_mode',
+  'vfr',
+  '-c:v',
+  'libsvtav1',
+  '-svtav1-params',
+  'fast-decode=2',
+  '-preset',
+  '8',
+  '-crf',
+  '36',
+  '-b:v',
+  '0',
+  '-pix_fmt',
+  'yuv420p10le',
+  '-profile:v',
+  '0',
+  '-loop',
+  '0',
+  output,
+];
+
+/** Pure. A plan as one line of log. */
+export const describePlan = (plan: EncodePlan): string => {
+  const kbit = (bitrate: number): string => `${Math.round(bitrate / 1000)}k`;
+  const { video, audio } = plan;
+  const videoPart = video.kind === 'copy' ? `copy ${video.codec}` : [
+    ENCODER[video.codec],
+    `cq ${video.cq}`,
+    `max ${kbit(video.maxBitrate)}`,
+    ...(video.scale ? [`scaled to ${video.scale.width}x${video.scale.height}`] : []),
+  ].join(' ');
+  const audioPart = audio.kind === 'encode' ? `aac ${kbit(audio.bitrate)}` : audio.kind;
+  return `video: ${videoPart}, audio: ${audioPart}`;
+};
+
+/** Runs one ffmpeg pass described by `args`. */
+export const ffmpeg = async (args: readonly string[]): Promise<void> => {
+  await run(FFMPEG, args);
+};

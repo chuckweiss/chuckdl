@@ -9,6 +9,12 @@
 /** Video codecs every Discord client plays inline. */
 export type Codec = 'h264' | 'h265';
 
+/**
+ * How hard a video is squeezed: its resolution cap and its bitrate.
+ * There is one tier so far. A per-request choice would add members here.
+ */
+export type Quality = 'low';
+
 /** What `yt-dlp -j` says about a video, narrowed to the fields we use. */
 export type VideoInfo = Readonly<{
   /** The URL that was probed, exactly as it was given to us. */
@@ -35,6 +41,7 @@ export type MediaFile = Readonly<{
 export type MediaOptions = Readonly<{
   /** The codec every produced video ends up in. */
   codec: Codec;
+  quality: Quality;
   /** Value for `yt-dlp --cookies-from-browser`, e.g. `firefox`. */
   cookiesFromBrowser?: string;
 }>;
@@ -43,12 +50,8 @@ export type MediaOptions = Readonly<{
 export type Media = Readonly<{
   /** Metadata only. Downloads nothing. */
   probe: (url: string) => Promise<VideoInfo>;
-  /**
-   * Downloads `url` into `dir` as a faststart mp4 in the configured codec.
-   * Shrinks it towards `maxBytes` when that is achievable at a watchable quality;
-   * otherwise the file comes back larger, so callers that care must check `bytes`.
-   */
-  video: (url: string, dir: string, maxBytes: number) => Promise<MediaFile>;
+  /** Downloads `url` into `dir` as a faststart mp4 in the configured codec and quality. */
+  video: (url: string, dir: string) => Promise<MediaFile>;
   /** Downloads `url` into `dir` as a silent, looping animation. */
   gif: (url: string, dir: string) => Promise<MediaFile>;
 }>;
@@ -88,24 +91,26 @@ export type R2Config = Readonly<{
   bucket: string;
 }>;
 
-/** Everything link sharing needs. Absent as a whole when it is not set up. */
-export type ShareConfig = Readonly<{
-  /** Local port of the page server that the Cloudflare Tunnel points at. */
-  port: number;
+/** The page server behind `https://<host>/<key>/<video url>` links. */
+export type PagesConfig = Readonly<{
   /** Secret first path segment of every page URL. */
   key: string;
+  /** Local port the Cloudflare Tunnel points at. */
+  port: number;
+}>;
+
+/** Everything link sharing needs. Absent as a whole when R2 is not set up. */
+export type ShareConfig = Readonly<{
   /** Public origin of the R2 bucket, e.g. `https://v.example.com`. */
   videoOrigin: string;
-  /** Size shared videos are shrunk towards. */
-  maxBytes: number;
   r2: R2Config;
+  /** Present only when pasted page links are wanted on top of the bot's own replies. */
+  pages?: PagesConfig;
 }>;
 
 export type Config = Readonly<{
   discordToken: string;
   media: MediaOptions;
-  /** Largest file the bot may attach to a Discord message. */
-  uploadMaxBytes: number;
   /** Where log lines are appended, next to the console. */
   logFile: string;
   share?: ShareConfig;

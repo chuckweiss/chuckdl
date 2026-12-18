@@ -1,0 +1,509 @@
+import { assertEquals, assertThrows } from '@std/assert';
+import type { Codec } from './types.ts';
+import {
+  describePlan,
+  encodeArgs,
+  type EncodePlan,
+  fitSize,
+  gifArgs,
+  type MediaProbe,
+  parseMediaProbe,
+  planEncode,
+  type Size,
+} from './ffmpeg.ts';
+
+type Video = NonNullable<MediaProbe['video']>;
+type Audio = NonNullable<MediaProbe['audio']>;
+
+/** A 720p h264 + AAC download, the commonest thing yt-dlp hands over. `null` audio means a silent file. */
+const source = (
+  video: Partial<Video> = {},
+  audio: Audio | null = { codec: 'aac', bitrate: 128_000 },
+): MediaProbe => ({
+  durationSeconds: 60,
+  bytes: 12_000_000,
+  video: {
+    codec: 'h264',
+    width: 1280,
+    height: 720,
+    pixelFormat: 'yuv420p',
+    bitrate: 1_500_000,
+    ...video,
+  },
+  ...(audio ? { audio } : {}),
+});
+
+const plan = (probe: MediaProbe, codec: Codec): EncodePlan =>
+  planEncode(probe, { codec, quality: 'low' });
+
+Deno.test('fitSize caps the smaller dimension, never upscales and keeps dimensions even', () => {
+  const cases: ReadonlyArray<readonly [Size, Size]> = [
+    [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }],
+    [{ width: 1080, height: 1920 }, { width: 720, height: 1280 }],
+    [{ width: 3840, height: 2160 }, { width: 1280, height: 720 }],
+    [{ width: 1280, height: 720 }, { width: 1280, height: 720 }],
+    [{ width: 720, height: 1280 }, { width: 720, height: 1280 }],
+    [{ width: 320, height: 240 }, { width: 320, height: 240 }],
+    [{ width: 1080, height: 1080 }, { width: 720, height: 720 }],
+    // Wider than 16:9: the height is the smaller side, so the width stays above 1280.
+    [{ width: 2560, height: 1080 }, { width: 1706, height: 720 }],
+    [{ width: 1440, height: 1080 }, { width: 960, height: 720 }],
+    // Odd dimensions round down, so nothing is invented.
+    [{ width: 853, height: 479 }, { width: 852, height: 478 }],
+    [{ width: 1081, height: 1921 }, { width: 720, height: 1278 }],
+  ];
+
+  for (const [size, expected] of cases) assertEquals(fitSize(size, 720), expected);
+});
+
+Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
+  const cases: ReadonlyArray<readonly [string, unknown, MediaProbe]> = [
+    [
+      'an ordinary mp4: ffprobe prints numbers as strings',
+      {
+        streams: [
+          {
+            codec_type: 'video',
+            codec_name: 'h264',
+            width: 1280,
+            height: 720,
+            pix_fmt: 'yuv420p',
+            bit_rate: '2010951',
+            nb_frames: '38074',
+            disposition: { attached_pic: 0 },
+          },
+          { codec_type: 'audio', codec_name: 'aac', bit_rate: '386250', nb_frames: '29749' },
+        ],
+        format: { duration: '634.624000', size: '191105324', bit_rate: '2409052' },
+      },
+      {
+        durationSeconds: 634.624,
+        bytes: 191105324,
+        video: {
+          codec: 'h264',
+          width: 1280,
+          height: 720,
+          pixelFormat: 'yuv420p',
+          bitrate: 2010951,
+          frames: 38074,
+        },
+        audio: { codec: 'aac', bitrate: 386250 },
+      },
+    ],
+    [
+      'phone footage stored sideways is reported as it is displayed',
+      {
+        streams: [{
+          codec_type: 'video',
+          codec_name: 'hevc',
+          width: 1920,
+          height: 1080,
+          pix_fmt: 'yuv420p10le',
+          bit_rate: '8000000',
+          side_data_list: [{ rotation: -90 }],
+        }],
+        format: { duration: '3.0', size: '3000000', bit_rate: '8100000' },
+      },
+      {
+        durationSeconds: 3,
+        bytes: 3000000,
+        video: {
+          codec: 'hevc',
+          width: 1080,
+          height: 1920,
+          pixelFormat: 'yuv420p10le',
+          bitrate: 8000000,
+        },
+      },
+    ],
+    [
+      'a matroska file states no stream bitrates: the video falls back to the whole file',
+      {
+        streams: [
+          { codec_type: 'audio', codec_name: 'opus' },
+          {
+            codec_type: 'video',
+            codec_name: 'vp9',
+            width: 1920,
+            height: 1080,
+            pix_fmt: 'yuv420p',
+            side_data_list: [{ rotation: 180 }],
+          },
+        ],
+        format: { duration: '40.000000', size: '20770903', bit_rate: '4154180' },
+      },
+      {
+        durationSeconds: 40,
+        bytes: 20770903,
+        video: {
+          codec: 'vp9',
+          width: 1920,
+          height: 1080,
+          pixelFormat: 'yuv420p',
+          bitrate: 4154180,
+        },
+        audio: { codec: 'opus' },
+      },
+    ],
+    [
+      'cover art is not the video',
+      {
+        streams: [
+          {
+            codec_type: 'video',
+            codec_name: 'mjpeg',
+            width: 600,
+            height: 600,
+            disposition: { attached_pic: 1 },
+          },
+          {
+            codec_type: 'video',
+            codec_name: 'h264',
+            width: 640,
+            height: 360,
+            disposition: { attached_pic: 0 },
+          },
+        ],
+        format: { duration: '10', size: '1000' },
+      },
+      { durationSeconds: 10, bytes: 1000, video: { codec: 'h264', width: 640, height: 360 } },
+    ],
+    [
+      'an animated AVIF: the one-frame stream in front is skipped',
+      {
+        streams: [
+          {
+            codec_type: 'video',
+            codec_name: 'av1',
+            width: 270,
+            height: 480,
+            pix_fmt: 'yuv420p10le',
+            nb_frames: '1',
+          },
+          {
+            codec_type: 'video',
+            codec_name: 'av1',
+            width: 270,
+            height: 480,
+            pix_fmt: 'yuv420p10le',
+            nb_frames: '1054',
+          },
+        ],
+        format: { duration: '35.833333', size: '4191215', bit_rate: '935714' },
+      },
+      {
+        durationSeconds: 35.833333,
+        bytes: 4191215,
+        video: {
+          codec: 'av1',
+          width: 270,
+          height: 480,
+          pixelFormat: 'yuv420p10le',
+          bitrate: 935714,
+          frames: 1054,
+        },
+      },
+    ],
+    [
+      'a single picture is still a video when it is all there is',
+      {
+        streams: [{
+          codec_type: 'video',
+          codec_name: 'av1',
+          width: 64,
+          height: 64,
+          nb_frames: '1',
+        }],
+        format: {},
+      },
+      {
+        durationSeconds: 0,
+        bytes: 0,
+        video: { codec: 'av1', width: 64, height: 64, frames: 1 },
+      },
+    ],
+    ['audio only', {
+      streams: [{ codec_type: 'audio', codec_name: 'mp3', bit_rate: '128000' }],
+      format: { duration: '5.5', size: '88000' },
+    }, { durationSeconds: 5.5, bytes: 88000, audio: { codec: 'mp3', bitrate: 128000 } }],
+    ['nothing usable', { streams: 'nope', format: null }, { durationSeconds: 0, bytes: 0 }],
+    ['not even an object', null, { durationSeconds: 0, bytes: 0 }],
+  ];
+
+  for (const [name, json, expected] of cases) {
+    assertEquals(parseMediaProbe(json), expected, name);
+  }
+});
+
+Deno.test('planEncode copies only what already meets the tier', () => {
+  const copy = (codec: Codec): EncodePlan['video'] => ({ kind: 'copy', codec });
+  const cases: ReadonlyArray<readonly [string, MediaProbe, Codec, EncodePlan['video']]> = [
+    ['h264 within the tier, h264 wanted', source(), 'h264', copy('h264')],
+    ['hevc within the tier, h265 wanted', source({ codec: 'hevc' }), 'h265', copy('h265')],
+    [
+      'portrait 720x1280 is within the cap',
+      source({ codec: 'hevc', width: 720, height: 1280 }),
+      'h265',
+      copy('h265'),
+    ],
+    [
+      'exactly at the ceiling',
+      source({ codec: 'hevc', bitrate: 2_000_000 }),
+      'h265',
+      copy('h265'),
+    ],
+    [
+      'the wrong codec is encoded, with the source bitrate as its ceiling',
+      source(),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 1_500_000 },
+    ],
+    [
+      'hevc when h264 is wanted',
+      source({ codec: 'hevc', bitrate: 900_000 }),
+      'h264',
+      { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 900_000 },
+    ],
+    [
+      'a rich source is held to the tier ceiling',
+      source({ codec: 'vp9', bitrate: 6_000_000 }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
+    ],
+    [
+      'the h264 ceiling is higher',
+      source({ codec: 'av1', bitrate: 6_000_000 }),
+      'h264',
+      { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 2_500_000 },
+    ],
+    [
+      'the right codec above the ceiling',
+      source({ codec: 'hevc', bitrate: 2_000_001 }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
+    ],
+    [
+      'h264 between the two ceilings is copied in h264 mode',
+      source({ bitrate: 2_400_000 }),
+      'h264',
+      copy('h264'),
+    ],
+    [
+      'the right codec above the resolution cap',
+      source({ codec: 'hevc', width: 1920, height: 1080 }),
+      'h265',
+      {
+        kind: 'encode',
+        codec: 'h265',
+        cq: 32,
+        maxBitrate: 1_500_000,
+        scale: { width: 1280, height: 720 },
+      },
+    ],
+    [
+      'portrait 1080x1920 is capped by its width, not squashed to 405x720',
+      source({ width: 1080, height: 1920, bitrate: 4_500_000 }),
+      'h265',
+      {
+        kind: 'encode',
+        codec: 'h265',
+        cq: 32,
+        maxBitrate: 2_000_000,
+        scale: { width: 720, height: 1280 },
+      },
+    ],
+    [
+      'small sources are never upscaled',
+      source({ width: 320, height: 240, bitrate: 250_000 }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 250_000 },
+    ],
+    [
+      'odd dimensions are made even when encoding',
+      source({ codec: 'vp9', width: 853, height: 479 }),
+      'h265',
+      {
+        kind: 'encode',
+        codec: 'h265',
+        cq: 32,
+        maxBitrate: 1_500_000,
+        scale: { width: 852, height: 478 },
+      },
+    ],
+    [
+      '10-bit hevc is not something every client plays',
+      source({ codec: 'hevc', pixelFormat: 'yuv420p10le', bitrate: 800_000 }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 800_000 },
+    ],
+    [
+      'an unknown pixel format is not trusted',
+      source({ codec: 'hevc', pixelFormat: undefined }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 1_500_000 },
+    ],
+    [
+      'an unknown bitrate is not trusted either',
+      source({ codec: 'hevc', bitrate: undefined }),
+      'h265',
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
+    ],
+  ];
+
+  for (const [name, probe, codec, expected] of cases) {
+    assertEquals(plan(probe, codec).video, expected, name);
+  }
+});
+
+Deno.test('planEncode copies AAC the tier can live with and encodes everything else', () => {
+  const cases: ReadonlyArray<readonly [string, Audio | null, EncodePlan['audio']]> = [
+    ['stereo AAC as the web serves it', { codec: 'aac', bitrate: 127_999 }, { kind: 'copy' }],
+    ['AAC at the limit', { codec: 'aac', bitrate: 160_000 }, { kind: 'copy' }],
+    ['AAC of unknown bitrate', { codec: 'aac' }, { kind: 'copy' }],
+    ['5.1 AAC', { codec: 'aac', bitrate: 386_250 }, { kind: 'encode', bitrate: 96_000 }],
+    ['Opus', { codec: 'opus', bitrate: 120_000 }, { kind: 'encode', bitrate: 96_000 }],
+    ['Opus of unknown bitrate', { codec: 'opus' }, { kind: 'encode', bitrate: 96_000 }],
+    ['MP3', { codec: 'mp3', bitrate: 64_000 }, { kind: 'encode', bitrate: 96_000 }],
+    ['no audio', null, { kind: 'none' }],
+  ];
+
+  for (const [name, audio, expected] of cases) {
+    assertEquals(plan(source({}, audio), 'h265').audio, expected, name);
+  }
+});
+
+Deno.test('planEncode refuses a download without video', () => {
+  const audioOnly: MediaProbe = { durationSeconds: 5, bytes: 1000, audio: { codec: 'aac' } };
+
+  assertThrows(() => plan(audioOnly, 'h265'), Error, 'no video stream');
+});
+
+Deno.test('encodeArgs: copying both streams is a quiet remux to a faststart mp4', () => {
+  const cases: ReadonlyArray<readonly [Codec, string[]]> = [
+    ['h264', ['-c:v', 'copy']],
+    // Copied HEVC is retagged too: it may have arrived as hev1.
+    ['h265', ['-c:v', 'copy', '-tag:v', 'hvc1']],
+  ];
+
+  for (const [codec, video] of cases) {
+    assertEquals(
+      encodeArgs('in.mp4', 'out.mp4', { video: { kind: 'copy', codec }, audio: { kind: 'copy' } }),
+      [
+        ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+        ...['-i', 'in.mp4'],
+        ...['-map', '0:V:0'],
+        ...video,
+        ...['-map', '0:a:0', '-c:a', 'copy'],
+        ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
+        ...['-movflags', '+faststart'],
+        'out.mp4',
+      ],
+    );
+  }
+});
+
+Deno.test('encodeArgs: encoding h265 scales, constrains quality and tags hvc1', () => {
+  const args = encodeArgs('in.webm', 'out.mp4', {
+    video: {
+      kind: 'encode',
+      codec: 'h265',
+      cq: 32,
+      maxBitrate: 2_000_000,
+      scale: { width: 720, height: 1280 },
+    },
+    audio: { kind: 'encode', bitrate: 96_000 },
+  });
+
+  assertEquals(args, [
+    ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-i', 'in.webm'],
+    ...['-map', '0:V:0'],
+    ...['-vf', 'scale=720:1280:flags=lanczos'],
+    ...['-c:v', 'hevc_nvenc', '-preset', 'p5'],
+    ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '2000000', '-bufsize', '4000000'],
+    ...['-profile:v', 'main', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1'],
+    ...['-map', '0:a:0', '-c:a', 'aac', '-b:a', '96000', '-ac', '2'],
+    ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
+    ...['-movflags', '+faststart'],
+    'out.mp4',
+  ]);
+});
+
+Deno.test('encodeArgs: encoding h264 without scaling or audio', () => {
+  const args = encodeArgs('in.mp4', 'out.mp4', {
+    video: { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 1_500_000 },
+    audio: { kind: 'none' },
+  });
+
+  assertEquals(args, [
+    ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-i', 'in.mp4'],
+    ...['-map', '0:V:0'],
+    ...['-c:v', 'h264_nvenc', '-preset', 'p5'],
+    ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '1500000', '-bufsize', '3000000'],
+    ...['-profile:v', 'high', '-pix_fmt', 'yuv420p'],
+    '-an',
+    ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
+    ...['-movflags', '+faststart'],
+    'out.mp4',
+  ]);
+});
+
+Deno.test('encodeArgs never asks for AV1 or Opus', () => {
+  const plans: readonly EncodePlan[] = [
+    plan(source({ codec: 'av1' }, { codec: 'opus' }), 'h265'),
+    plan(source({ codec: 'av1' }, { codec: 'opus' }), 'h264'),
+    plan(source({ codec: 'hevc' }), 'h265'),
+  ];
+
+  for (const each of plans) {
+    const args = encodeArgs('in', 'out.mp4', each).join(' ');
+    assertEquals(/av1|opus/i.test(args), false, args);
+  }
+});
+
+Deno.test('gifArgs is the animated AVIF recipe, capped at 480 high without upscaling', () => {
+  assertEquals(gifArgs('in.mp4', 'out.avif'), [
+    ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-i', 'in.mp4'],
+    '-an',
+    ...['-vf', "mpdecimate,scale=-2:'min(480,ih)':flags=lanczos,setsar=1"],
+    ...['-fps_mode', 'vfr'],
+    ...['-c:v', 'libsvtav1', '-svtav1-params', 'fast-decode=2', '-preset', '8'],
+    ...['-crf', '36', '-b:v', '0'],
+    ...['-pix_fmt', 'yuv420p10le', '-profile:v', '0'],
+    ...['-loop', '0'],
+    'out.avif',
+  ]);
+});
+
+Deno.test('describePlan fits a plan on one line', () => {
+  const cases: ReadonlyArray<readonly [EncodePlan, string]> = [
+    [
+      { video: { kind: 'copy', codec: 'h265' }, audio: { kind: 'copy' } },
+      'video: copy h265, audio: copy',
+    ],
+    [
+      {
+        video: { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
+        audio: { kind: 'encode', bitrate: 96_000 },
+      },
+      'video: hevc_nvenc cq 32 max 2000k, audio: aac 96k',
+    ],
+    [
+      {
+        video: {
+          kind: 'encode',
+          codec: 'h264',
+          cq: 32,
+          maxBitrate: 1_486_301,
+          scale: { width: 720, height: 1280 },
+        },
+        audio: { kind: 'none' },
+      },
+      'video: h264_nvenc cq 32 max 1486k scaled to 720x1280, audio: none',
+    ],
+  ];
+
+  for (const [each, expected] of cases) assertEquals(describePlan(each), expected);
+});
