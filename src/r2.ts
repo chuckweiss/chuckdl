@@ -1,0 +1,53 @@
+/** Cloudflare R2 as `Storage`, through its S3 API. */
+
+import { AwsClient } from 'aws4fetch';
+import type { MediaFile, ShareConfig, Storage } from './types.ts';
+
+/** Enough of an error response to explain it, without dumping a whole HTML page into the log. */
+const ERROR_BODY_LIMIT = 500;
+
+export const createR2Storage = (
+  config: ShareConfig,
+  fetch: typeof globalThis.fetch = globalThis.fetch,
+): Storage => {
+  const { accountId, accessKeyId, secretAccessKey, bucket } = config.r2;
+  const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto' });
+  const bucketUrl = `https://${accountId}.r2.cloudflarestorage.com/${encodeURIComponent(bucket)}`;
+
+  // Only aws4fetch's signing is used; its own fetch would retry and bypass the injected one.
+  const send = async (key: string, init: RequestInit): Promise<Response> =>
+    await fetch(await signer.sign(`${bucketUrl}/${encodeURIComponent(key)}`, init));
+
+  const failure = async (method: string, key: string, response: Response): Promise<Error> => {
+    const body = (await response.text().catch(() => '')).trim().slice(0, ERROR_BODY_LIMIT);
+    return new Error(
+      `R2 ${method} ${key} failed with ${response.status}${body ? `: ${body}` : ''}`,
+    );
+  };
+
+  const has = async (key: string): Promise<boolean> => {
+    const response = await send(key, { method: 'HEAD' });
+    if (response.status === 404) return false;
+    if (response.ok) return true;
+    throw await failure('HEAD', key, response);
+  };
+
+  const put = async (key: string, file: MediaFile): Promise<void> => {
+    // Buffered on purpose: given a stream, Deno's fetch drops the declared Content-Length and
+    // sends chunked transfer encoding, which PutObject rejects. A 720p low-bitrate video fits in
+    // memory comfortably; hours-long ones would want a multipart upload instead.
+    const body = await Deno.readFile(file.path);
+    const response = await send(key, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(body.byteLength) },
+      body,
+    });
+    if (!response.ok) throw await failure('PUT', key, response);
+    await response.body?.cancel();
+  };
+
+  const origin = config.videoOrigin.replace(/\/+$/, '');
+  const url = (key: string): string => `${origin}/${encodeURIComponent(key)}`;
+
+  return { has, put, url };
+};
