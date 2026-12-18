@@ -69,7 +69,7 @@ try {
 
   const media = createMedia(config.media, log);
   const share = config.share &&
-    createShare({ media, encoding: config.media, store: createR2Store(config.share), log });
+    createShare({ media, codec: config.media.codec, store: createR2Store(config.share), log });
   if (share && config.share?.pages) servePages(config.share.pages, share, log);
   if (!share) log.info('R2 is not configured: videos are uploaded to Discord instead of linked');
 

@@ -27,7 +27,7 @@ const problemsWith = (env: Env): string => assertThrows(() => loadConfig(env), E
 Deno.test('defaults: only a token gives an upload-only bot', () => {
   assertEquals(loadConfig({ DISCORD_TOKEN: TOKEN }), {
     discordToken: TOKEN,
-    media: { codec: 'h265', quality: 'low' },
+    media: { codec: 'h265' },
   });
 });
 
@@ -48,7 +48,7 @@ Deno.test('blank and whitespace-only values count as unset', () => {
   });
   assertEquals(config, {
     discordToken: TOKEN,
-    media: { codec: 'h265', quality: 'low' },
+    media: { codec: 'h265' },
   });
 });
 
@@ -65,7 +65,7 @@ Deno.test('every variable is read', () => {
   });
   assertEquals(config, {
     discordToken: TOKEN,
-    media: { codec: 'h264', quality: 'low', cookiesFromBrowser: 'firefox' },
+    media: { codec: 'h264', cookiesFromBrowser: 'firefox' },
     share: {
       ...R2_CONFIG,
       videoOrigin: 'https://pub-123.r2.dev',

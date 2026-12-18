@@ -8,7 +8,7 @@
 
 import { assert, assertEquals, assertLess, assertLessOrEqual } from '@std/assert';
 import { basename, dirname, extname } from '@std/path';
-import type { Codec, Logger, MediaFile } from './types.ts';
+import type { Logger, MediaFile } from './types.ts';
 import { probeFile } from './ffmpeg.ts';
 import { createMedia } from './media.ts';
 import { run, withTempDir } from './process.ts';
@@ -19,13 +19,15 @@ const ignore = url === '';
 /** Discord gives a preview ten seconds in all, and the probe is only its first step. */
 const PROBE_BUDGET_MS = 10_000;
 
-const TAG: Readonly<Record<Codec, string>> = { h264: 'avc1', h265: 'hvc1' };
-/** 8-bit 4:2:0 profiles. An encode is Main (h265) or High (h264); a copied h264 keeps the one it came with. */
-const PROFILES: Readonly<Record<Codec, readonly string[]>> = {
-  h264: ['High', 'Main', 'Constrained Baseline', 'Baseline'],
-  h265: ['Main'],
+/**
+ * What a produced video may be, by ffprobe's codec name: the mp4 tag it must carry and its
+ * 8-bit 4:2:0 profiles. Either codec is right whichever is configured, because a download
+ * that is already one of them is kept as it is.
+ */
+const PLAYABLE: Readonly<Record<string, Readonly<{ tag: string; profiles: readonly string[] }>>> = {
+  h264: { tag: 'avc1', profiles: ['High', 'Main', 'Constrained Baseline', 'Baseline'] },
+  hevc: { tag: 'hvc1', profiles: ['Main'] },
 };
-const PROBED_CODEC: Readonly<Record<Codec, string>> = { h264: 'h264', h265: 'hevc' };
 
 type Recorder = Readonly<{ log: Logger; lines: string[] }>;
 
@@ -82,7 +84,7 @@ const names = async (dir: string): Promise<string[]> =>
 const strays = async (dir: string): Promise<string[]> =>
   (await names(dir)).filter((name) => /\.(part|ytdl|mp4|mkv|webm|m4a|avif)$/.test(name));
 
-const assertVideo = async (file: MediaFile, dir: string, codec: Codec): Promise<void> => {
+const assertVideo = async (file: MediaFile, dir: string): Promise<void> => {
   const stem = basename(file.path, extname(file.path));
   assertEquals(dirname(file.path), dir);
   assertEquals(extname(file.path), '.mp4');
@@ -93,20 +95,16 @@ const assertVideo = async (file: MediaFile, dir: string, codec: Codec): Promise<
 
   const probe = await probeFile(file.path);
   const video = await streamFields(file.path, 'v');
-  assertEquals(video.codec_name, PROBED_CODEC[codec]);
-  assertEquals(video.codec_tag_string, TAG[codec]);
-  assertEquals(video.pix_fmt, 'yuv420p');
-  assert(PROFILES[codec].includes(video.profile ?? ''), `profile ${video.profile}`);
+  const playable = PLAYABLE[video.codec_name ?? ''];
+  assert(playable, `codec ${video.codec_name}`);
+  assertEquals(video.codec_tag_string, playable.tag);
+  assert(['yuv420p', 'yuvj420p'].includes(video.pix_fmt ?? ''), `pixel format ${video.pix_fmt}`);
+  assert(playable.profiles.includes(video.profile ?? ''), `profile ${video.profile}`);
   assert(probe.video);
-  assertLessOrEqual(Math.min(probe.video.width, probe.video.height), 720);
   assertEquals(probe.video.width % 2, 0);
   assertEquals(probe.video.height % 2, 0);
 
-  if (probe.audio) {
-    const audio = await streamFields(file.path, 'a');
-    assertEquals(audio.codec_name, 'aac');
-    assertLessOrEqual(Number(audio.channels), 2);
-  }
+  if (probe.audio) assert(['aac', 'opus'].includes(probe.audio.codec), probe.audio.codec);
 
   // Faststart: the index comes before the video data.
   const boxes = await topLevelBoxes(file.path);
@@ -118,7 +116,7 @@ Deno.test({
   name: 'e2e: probe describes the video well inside the preview budget',
   ignore,
   fn: async () => {
-    const media = createMedia({ codec: 'h265', quality: 'low' }, recorder().log);
+    const media = createMedia({ codec: 'h265' }, recorder().log);
 
     const started = performance.now();
     const info = await media.probe(url);
@@ -133,16 +131,17 @@ Deno.test({
 
 for (const codec of ['h265', 'h264'] as const) {
   Deno.test({
-    name: `e2e: video becomes a faststart ${codec} mp4 and stays inside its directory`,
+    name:
+      `e2e: video becomes a faststart mp4 that plays (encoding to ${codec}) and stays inside its directory`,
     ignore,
     fn: () =>
       withTempDir(async (dir) => {
         const { log, lines } = recorder();
         const cwdBefore = await strays(Deno.cwd());
 
-        const file = await createMedia({ codec, quality: 'low' }, log).video(url, dir);
+        const file = await createMedia({ codec }, log).video(url, dir);
 
-        await assertVideo(file, dir, codec);
+        await assertVideo(file, dir);
         assertEquals(await strays(Deno.cwd()), cwdBefore);
         // One line each for the download, the plan and the result.
         assertEquals(lines.length, 3, lines.join('\n'));
@@ -157,7 +156,7 @@ Deno.test({
     withTempDir(async (dir) => {
       const { log, lines } = recorder();
 
-      const file = await createMedia({ codec: 'h265', quality: 'low' }, log).gif(url, dir);
+      const file = await createMedia({ codec: 'h265' }, log).gif(url, dir);
 
       assertEquals(dirname(file.path), dir);
       assertEquals(extname(file.path), '.avif');

@@ -9,18 +9,6 @@
 /** Video codecs a produced video can be in. Which Discord clients play h265 inline is still being tested. */
 export type Codec = 'h264' | 'h265';
 
-/**
- * How hard a video is squeezed: its resolution cap and its bitrate.
- * There is one tier so far. A per-request choice would add members here.
- */
-export type Quality = 'low';
-
-/** What every produced video is encoded to. Two encodings of one source are different files. */
-export type Encoding = Readonly<{
-  codec: Codec;
-  quality: Quality;
-}>;
-
 /** What `yt-dlp -j` says about a video, narrowed to the fields we use. */
 export type VideoInfo = Readonly<{
   /** The URL that was probed, exactly as it was given to us. */
@@ -43,18 +31,24 @@ export type MediaFile = Readonly<{
 }>;
 
 /** Tunables for the download and encode pipeline. */
-export type MediaOptions =
-  & Encoding
-  & Readonly<{
-    /** Value for `yt-dlp --cookies-from-browser`, e.g. `firefox`. */
-    cookiesFromBrowser?: string;
-  }>;
+export type MediaOptions = Readonly<{
+  /**
+   * What a video is encoded to when it has to be encoded. A download that is already
+   * H.264 or H.265 is kept in the codec it came in, whichever this says.
+   */
+  codec: Codec;
+  /** Value for `yt-dlp --cookies-from-browser`, e.g. `firefox`. */
+  cookiesFromBrowser?: string;
+}>;
 
 /** The download and encode pipeline: yt-dlp and ffmpeg behind three functions. */
 export type Media = Readonly<{
   /** Metadata only. Downloads nothing. */
   probe: (url: string) => Promise<VideoInfo>;
-  /** Downloads `url` into `dir` as a faststart mp4 in the configured codec and quality. */
+  /**
+   * Downloads `url` into `dir` as a faststart mp4 of H.264 or H.265: the site's own
+   * when it has one, otherwise encoded at 720p at most.
+   */
   video: (url: string, dir: string) => Promise<MediaFile>;
   /** Downloads `url` into `dir` as a silent, looping animation. */
   gif: (url: string, dir: string) => Promise<MediaFile>;

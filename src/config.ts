@@ -113,7 +113,7 @@ export const loadConfig = (env: Env): Config => {
   const discordToken = read(env, 'DISCORD_TOKEN');
   if (discordToken === undefined) problems.push('DISCORD_TOKEN is required');
 
-  const media = { codec: parseCodec(env, problems), quality: 'low' } as const;
+  const media = { codec: parseCodec(env, problems) };
   const share = parseShare(env, problems);
 
   if (discordToken === undefined || problems.length > 0) {

@@ -7,8 +7,46 @@ import { run } from './process.ts';
 
 const YT_DLP = 'yt-dlp';
 
-/** yt-dlp's `res` is the smaller dimension, so this also caps portrait video at 720 wide. */
-const MAX_RESOLUTION = 720;
+/**
+ * What a download is for, which decides the rendition worth fetching. A GIF is scaled down
+ * whatever it starts as, so it never needs more than a small one.
+ */
+export type Purpose = 'video' | 'gif';
+
+/** The cap an encode applies anyway, so nothing bigger is fetched when an encode is certain. */
+const ENCODED_RESOLUTION = 720;
+
+/**
+ * H.264 or H.265 as sites spell them (`avc1.64002A`, `h264`, `hev1.1.6.L93.B0`, `hvc1`, `H.265`).
+ * The `?` lets a format through when the site does not say what it is: that is found out
+ * after the download, and it is H.264 far more often than not.
+ */
+const KEPT_CODEC = "[vcodec~=?'(?i)^(avc|hev|hvc|hevc|[hx][.]?26[45])']";
+
+/** Of known size. A format with neither a codec nor a size is not worth more than a known video. */
+const SIZED = '[height>0]';
+
+/** At most 720 on the smaller side: landscape (or unknown) by its height, portrait by its width. */
+const SMALL_LANDSCAPE = `[aspect_ratio>=?1][height<=?${ENCODED_RESOLUTION}]`;
+const SMALL_PORTRAIT = `[width<=${ENCODED_RESOLUTION}]`;
+
+/**
+ * yt-dlp tries these in order and takes the first that matches anything. Each comes in two
+ * shapes, as yt-dlp's own default does: separate video and audio, then a single file.
+ *
+ * 1. The best rendition that is H.264 or H.265, because that one is not encoded at all.
+ * 2. The site has neither, so an encode is certain: a rendition of at most 720p.
+ * 3. Whatever there is.
+ */
+const VIDEO_FORMAT = [
+  `bv*${KEPT_CODEC}${SIZED}+ba`,
+  `b${KEPT_CODEC}${SIZED}`,
+  `(bv*${SMALL_LANDSCAPE}/bv*${SMALL_PORTRAIT})+ba`,
+  `b${SMALL_LANDSCAPE}`,
+  `b${SMALL_PORTRAIT}`,
+  'bv*+ba',
+  'b',
+].join('/');
 
 /** Extractor and id only: titles carry emoji and characters Windows refuses in file names. */
 const OUTPUT_TEMPLATE = '%(extractor)s-%(id)s.%(ext)s';
@@ -51,10 +89,30 @@ const urlArgs = (url: string): string[] => {
   return ['--', href];
 };
 
+/**
+ * What "best" means among the formats a selector lets through, most important first:
+ * the original language, resolution, frame rate, SDR before HDR (the result is 8-bit, and
+ * HDR shown without tone mapping looks washed out), the configured codec where a site has
+ * both, AAC before Opus because it plays everywhere and costs nothing where both exist, and
+ * stereo before surround, which is kept as it comes and costs bits nobody hears in Discord.
+ * yt-dlp's `res` is the smaller dimension, so a cap on it also caps portrait video by its width.
+ */
+const sortOrder = (options: MediaOptions, maxResolution?: number): string =>
+  [
+    'lang',
+    maxResolution === undefined ? 'res' : `res:${maxResolution}`,
+    'fps',
+    'hdr:sdr',
+    `vcodec:${options.codec}`,
+    'acodec:aac',
+    'channels:2',
+  ].join(',');
+
 /** Pure. Format selection shared by probe and download, so the probed width/height describe the file we will fetch. */
-export const selectionArgs = (options: MediaOptions): string[] => [
-  '-S',
-  `res:${MAX_RESOLUTION},vcodec:${options.codec},acodec:aac`,
+export const selectionArgs = (options: MediaOptions, purpose: Purpose): string[] => [
+  ...(purpose === 'video'
+    ? ['-f', VIDEO_FORMAT, '-S', sortOrder(options)]
+    : ['-S', sortOrder(options, ENCODED_RESOLUTION)]),
   '--use-extractors',
   'default,-generic',
   '--no-playlist',
@@ -66,15 +124,20 @@ export const selectionArgs = (options: MediaOptions): string[] => [
 /** Pure. Arguments that print one video's metadata as JSON and download nothing. */
 export const probeArgs = (url: string, options: MediaOptions): string[] => [
   ...BASE_ARGS,
-  ...selectionArgs(options),
+  ...selectionArgs(options, 'video'),
   '-j',
   ...urlArgs(url),
 ];
 
 /** Pure. Arguments that download one video into `dir` and print where it ended up. */
-export const downloadArgs = (url: string, dir: string, options: MediaOptions): string[] => [
+export const downloadArgs = (
+  url: string,
+  dir: string,
+  options: MediaOptions,
+  purpose: Purpose,
+): string[] => [
   ...BASE_ARGS,
-  ...selectionArgs(options),
+  ...selectionArgs(options, purpose),
   '--merge-output-format',
   'mp4',
   '--restrict-filenames',
@@ -144,10 +207,11 @@ export const download = async (
   url: string,
   dir: string,
   options: MediaOptions,
+  purpose: Purpose,
 ): Promise<string> =>
   parseDownloadOutput(
     url,
-    await run(YT_DLP, downloadArgs(url, dir, options), { timeoutMs: DOWNLOAD_TIMEOUT }),
+    await run(YT_DLP, downloadArgs(url, dir, options, purpose), { timeoutMs: DOWNLOAD_TIMEOUT }),
   );
 
 /** Updates yt-dlp in place (`yt-dlp -U`) and resolves to its one-line summary. */

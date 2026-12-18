@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects, assertStrictEquals } from '@std/assert';
 import { createShare, objectKey } from './share.ts';
-import type { Encoding, Logger, Media, MediaFile, Store, VideoInfo } from './types.ts';
+import type { Logger, Media, MediaFile, Store, VideoInfo } from './types.ts';
 
 const info: VideoInfo = {
   url: 'https://www.youtube.com/watch?v=abc',
@@ -19,8 +19,7 @@ const recordingLog = () => {
   return { log, lines, of: (level: string) => lines.filter(([l]) => l === level) };
 };
 
-const H265: Encoding = { codec: 'h265', quality: 'low' };
-const KEY = 'youtube-abc-h265-low.mp4';
+const KEY = 'youtube-abc-h265.mp4';
 const VIDEO_URL = `https://v.example.com/${KEY}`;
 
 const fakeStore = (existing: readonly string[] = []) => {
@@ -42,7 +41,7 @@ const fakeStore = (existing: readonly string[] = []) => {
 };
 
 const shareOf = (media: Media, store: Store, log: Logger = recordingLog().log) =>
-  createShare({ media, encoding: H265, store, log });
+  createShare({ media, codec: 'h265', store, log });
 
 type VideoTask = (url: string, dir: string) => Promise<MediaFile>;
 
@@ -65,18 +64,18 @@ const fakeMedia = (video: VideoTask, probe?: (url: string) => Promise<VideoInfo>
 const fileOf = (bytes: number): VideoTask => (_url, dir) =>
   Promise.resolve({ path: `${dir}/video.mp4`, bytes });
 
-Deno.test('objectKey: extractor, id and encoding, made URL- and S3-safe', () => {
+Deno.test('objectKey: extractor, id and the configured codec, made URL- and S3-safe', () => {
   const cases: ReadonlyArray<readonly [string, string, string]> = [
-    ['youtube', 'dQw4w9WgXcQ', 'youtube-dQw4w9WgXcQ-h265-low.mp4'],
-    ['Youtube', 'a-b_c', 'youtube-a-b_c-h265-low.mp4'],
-    ['twitter:broadcast', '1/2?x', 'twitter_broadcast-1_2_x-h265-low.mp4'],
-    ['TikTok', '7.3 é', 'tiktok-7_3__-h265-low.mp4'],
+    ['youtube', 'dQw4w9WgXcQ', 'youtube-dQw4w9WgXcQ-h265.mp4'],
+    ['Youtube', 'a-b_c', 'youtube-a-b_c-h265.mp4'],
+    ['twitter:broadcast', '1/2?x', 'twitter_broadcast-1_2_x-h265.mp4'],
+    ['TikTok', '7.3 é', 'tiktok-7_3__-h265.mp4'],
   ];
   for (const [extractor, id, expected] of cases) {
-    assertEquals(objectKey({ ...info, extractor, id }, H265), expected);
+    assertEquals(objectKey({ ...info, extractor, id }, 'h265'), expected);
   }
-  // The same video in another codec is another object, so a change of codec never serves old files.
-  assertEquals(objectKey(info, { codec: 'h264', quality: 'low' }), 'youtube-abc-h264-low.mp4');
+  // Under another configured codec the same video is another object, so a change never serves old files.
+  assertEquals(objectKey(info, 'h264'), 'youtube-abc-h264.mp4');
 });
 
 Deno.test('share: videoUrl is where the store serves the object key', () => {

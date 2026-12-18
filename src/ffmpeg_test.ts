@@ -34,9 +34,6 @@ const source = (
   ...(audio ? { audio } : {}),
 });
 
-const plan = (probe: MediaProbe, codec: Codec): EncodePlan =>
-  planEncode(probe, { codec, quality: 'low' });
-
 Deno.test('fitSize caps the smaller dimension, never upscales and keeps dimensions even', () => {
   const cases: ReadonlyArray<readonly [Size, Size]> = [
     [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }],
@@ -246,37 +243,32 @@ Deno.test('parseMediaProbe narrows ffprobe JSON', () => {
   }
 });
 
-Deno.test('planEncode copies only what already meets the tier', () => {
+Deno.test('planEncode keeps H.264 and H.265 as they are and encodes everything else at 720p', () => {
   const copy = (codec: Codec): EncodePlan['video'] => ({ kind: 'copy', codec });
+  const to720p = { scale: { width: 1280, height: 720 } };
   const cases: ReadonlyArray<readonly [string, MediaProbe, Codec, EncodePlan['video']]> = [
-    ['h264 within the tier, h264 wanted', source(), 'h264', copy('h264')],
-    ['hevc within the tier, h265 wanted', source({ codec: 'hevc' }), 'h265', copy('h265')],
+    ['h264', source(), 'h265', copy('h264')],
+    ['hevc', source({ codec: 'hevc' }), 'h265', copy('h265')],
+    // The configured codec is what to encode to. It is no reason to encode.
+    ['hevc when h264 is configured', source({ codec: 'hevc' }), 'h264', copy('h265')],
     [
-      'portrait 720x1280 is within the cap',
-      source({ codec: 'hevc', width: 720, height: 1280 }),
+      '1080p60 h264',
+      source({ width: 1920, height: 1080, bitrate: 4_200_000 }),
       'h265',
-      copy('h265'),
+      copy('h264'),
     ],
+    ['4K hevc', source({ codec: 'hevc', width: 3840, height: 2160 }), 'h264', copy('h265')],
+    ['portrait', source({ width: 1080, height: 1920 }), 'h265', copy('h264')],
+    ['full-range 4:2:0', source({ pixelFormat: 'yuvj420p' }), 'h265', copy('h264')],
+    ['of unknown bitrate', source({ bitrate: undefined }), 'h265', copy('h264')],
     [
-      'exactly at the ceiling',
-      source({ codec: 'hevc', bitrate: 2_000_000 }),
-      'h265',
-      copy('h265'),
-    ],
-    [
-      'the wrong codec is encoded, with the source bitrate as its ceiling',
-      source(),
+      'vp9, with the source bitrate as its ceiling',
+      source({ codec: 'vp9' }),
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 1_500_000 },
     ],
     [
-      'hevc when h264 is wanted',
-      source({ codec: 'hevc', bitrate: 900_000 }),
-      'h264',
-      { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 900_000 },
-    ],
-    [
-      'a rich source is held to the tier ceiling',
+      'a rich source is held to the ceiling',
       source({ codec: 'vp9', bitrate: 6_000_000 }),
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
@@ -288,32 +280,20 @@ Deno.test('planEncode copies only what already meets the tier', () => {
       { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 2_500_000 },
     ],
     [
-      'the right codec above the ceiling',
-      source({ codec: 'hevc', bitrate: 2_000_001 }),
+      'an unknown bitrate gets the ceiling',
+      source({ codec: 'av1', bitrate: undefined }),
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
     ],
     [
-      'h264 between the two ceilings is copied in h264 mode',
-      source({ bitrate: 2_400_000 }),
-      'h264',
-      copy('h264'),
-    ],
-    [
-      'the right codec above the resolution cap',
-      source({ codec: 'hevc', width: 1920, height: 1080 }),
+      '4K av1 comes down to 720p',
+      source({ codec: 'av1', width: 3840, height: 2160, bitrate: 8_169_871 }),
       'h265',
-      {
-        kind: 'encode',
-        codec: 'h265',
-        cq: 32,
-        maxBitrate: 1_500_000,
-        scale: { width: 1280, height: 720 },
-      },
+      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000, ...to720p },
     ],
     [
       'portrait 1080x1920 is capped by its width, not squashed to 405x720',
-      source({ width: 1080, height: 1920, bitrate: 4_500_000 }),
+      source({ codec: 'vp9', width: 1080, height: 1920, bitrate: 4_500_000 }),
       'h265',
       {
         kind: 'encode',
@@ -325,7 +305,7 @@ Deno.test('planEncode copies only what already meets the tier', () => {
     ],
     [
       'small sources are never upscaled',
-      source({ width: 320, height: 240, bitrate: 250_000 }),
+      source({ codec: 'mpeg4', width: 320, height: 240, bitrate: 250_000 }),
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 250_000 },
     ],
@@ -348,44 +328,71 @@ Deno.test('planEncode copies only what already meets the tier', () => {
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 800_000 },
     ],
     [
+      '10-bit h264, to the configured codec',
+      source({ pixelFormat: 'yuv420p10le', width: 1920, height: 1080 }),
+      'h264',
+      { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 1_500_000, ...to720p },
+    ],
+    [
       'an unknown pixel format is not trusted',
       source({ codec: 'hevc', pixelFormat: undefined }),
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 1_500_000 },
     ],
     [
-      'an unknown bitrate is not trusted either',
-      source({ codec: 'hevc', bitrate: undefined }),
-      'h265',
-      { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 2_000_000 },
-    ],
-    [
       'a still picture with music: the ceiling stops following the source down',
-      source({ bitrate: 20_000 }),
+      source({ codec: 'vp9', bitrate: 20_000 }),
       'h265',
       { kind: 'encode', codec: 'h265', cq: 32, maxBitrate: 250_000 },
     ],
   ];
 
   for (const [name, probe, codec, expected] of cases) {
-    assertEquals(plan(probe, codec).video, expected, name);
+    assertEquals(planEncode(probe, codec).video, expected, name);
   }
 });
 
-Deno.test('planEncode copies AAC the tier can live with and encodes everything else', () => {
+Deno.test('planEncode encodes a download too big for Discord to play, even one it could keep', () => {
+  const hd = { width: 1920, height: 1080, bitrate: 4_000_000 };
+  const sized = (bytes: number, video: Partial<Video> = {}): MediaProbe => ({
+    ...source({ ...hd, ...video }),
+    bytes,
+  });
+  const encoded: EncodePlan['video'] = {
+    kind: 'encode',
+    codec: 'h265',
+    cq: 32,
+    maxBitrate: 2_000_000,
+    scale: { width: 1280, height: 720 },
+  };
+
+  assertEquals(planEncode(sized(475_000_000), 'h265').video, { kind: 'copy', codec: 'h264' });
+  assertEquals(planEncode(sized(475_000_001), 'h265').video, encoded);
+  assertEquals(planEncode(sized(2_000_000_000, { codec: 'hevc' }), 'h265').video, encoded);
+  // Already 720p: there is nothing to scale, only a bitrate to bring down.
+  assertEquals(
+    planEncode(sized(600_000_000, { width: 1280, height: 720 }), 'h264').video,
+    { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 2_500_000 },
+  );
+  // The audio is kept all the same.
+  assertEquals(planEncode(sized(2_000_000_000), 'h265').audio, { kind: 'copy' });
+});
+
+Deno.test('planEncode keeps AAC and Opus and encodes every other audio codec', () => {
   const cases: ReadonlyArray<readonly [string, Audio | null, EncodePlan['audio']]> = [
     ['stereo AAC as the web serves it', { codec: 'aac', bitrate: 127_999 }, { kind: 'copy' }],
-    ['AAC at the limit', { codec: 'aac', bitrate: 160_000 }, { kind: 'copy' }],
     ['AAC of unknown bitrate', { codec: 'aac' }, { kind: 'copy' }],
-    ['5.1 AAC', { codec: 'aac', bitrate: 386_250 }, { kind: 'encode', bitrate: 96_000 }],
-    ['Opus', { codec: 'opus', bitrate: 120_000 }, { kind: 'encode', bitrate: 96_000 }],
-    ['Opus of unknown bitrate', { codec: 'opus' }, { kind: 'encode', bitrate: 96_000 }],
+    ['5.1 AAC', { codec: 'aac', bitrate: 386_250 }, { kind: 'copy' }],
+    ['Opus', { codec: 'opus', bitrate: 125_568 }, { kind: 'copy' }],
+    ['Opus of unknown bitrate', { codec: 'opus' }, { kind: 'copy' }],
     ['MP3', { codec: 'mp3', bitrate: 64_000 }, { kind: 'encode', bitrate: 96_000 }],
+    ['AC-3', { codec: 'ac3', bitrate: 384_000 }, { kind: 'encode', bitrate: 96_000 }],
+    ['Vorbis', { codec: 'vorbis' }, { kind: 'encode', bitrate: 96_000 }],
     ['no audio', null, { kind: 'none' }],
   ];
 
   for (const [name, audio, expected] of cases) {
-    assertEquals(plan(source({}, audio), 'h265').audio, expected, name);
+    assertEquals(planEncode(source({}, audio), 'h265').audio, expected, name);
   }
 });
 
@@ -405,7 +412,7 @@ Deno.test('planEncode and encodeArgs agree on which stream is the video', () => 
       {
         index: 2,
         codec_type: 'video',
-        codec_name: 'h264',
+        codec_name: 'vp9',
         width: 1920,
         height: 1080,
         pix_fmt: 'yuv420p',
@@ -414,7 +421,7 @@ Deno.test('planEncode and encodeArgs agree on which stream is the video', () => 
     ],
     format: { duration: '10', size: '1000', bit_rate: '800' },
   });
-  const made = plan(probe, 'h265');
+  const made = planEncode(probe, 'h265');
 
   assertEquals(made.videoStream, 2);
   // Planned for the 1080p stream, so that is the one that must be scaled and encoded.
@@ -426,7 +433,7 @@ Deno.test('planEncode and encodeArgs agree on which stream is the video', () => 
 Deno.test('planEncode refuses a download without video', () => {
   const audioOnly: MediaProbe = { durationSeconds: 5, bytes: 1000, audio: { codec: 'aac' } };
 
-  assertThrows(() => plan(audioOnly, 'h265'), Error, 'no video stream');
+  assertThrows(() => planEncode(audioOnly, 'h265'), Error, 'no video stream');
 });
 
 Deno.test('encodeArgs: copying both streams is a quiet remux to a faststart mp4', () => {
@@ -457,7 +464,7 @@ Deno.test('encodeArgs: copying both streams is a quiet remux to a faststart mp4'
   }
 });
 
-Deno.test('encodeArgs: encoding h265 scales, constrains quality and tags hvc1', () => {
+Deno.test('encodeArgs: encoding h265 decodes on the GPU, scales, constrains quality and tags hvc1', () => {
   const args = encodeArgs('in.webm', 'out.mp4', {
     videoStream: 1,
     video: {
@@ -472,12 +479,13 @@ Deno.test('encodeArgs: encoding h265 scales, constrains quality and tags hvc1', 
 
   assertEquals(args, [
     ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-hwaccel', 'cuda'],
     ...['-i', 'in.webm'],
     ...['-map', '0:1'],
-    ...['-vf', 'scale=720:1280:flags=lanczos'],
-    ...['-c:v', 'hevc_nvenc', '-preset', 'p5'],
+    ...['-vf', 'scale=720:1280:flags=bilinear,format=nv12|yuv420p'],
+    ...['-c:v', 'hevc_nvenc', '-preset', 'p1'],
     ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '2000000', '-bufsize', '4000000'],
-    ...['-profile:v', 'main', '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1'],
+    ...['-profile:v', 'main', '-tag:v', 'hvc1'],
     ...['-map', '0:a:0', '-c:a', 'aac', '-b:a', '96000', '-ac', '2'],
     ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
     ...['-movflags', '+faststart'],
@@ -494,11 +502,13 @@ Deno.test('encodeArgs: encoding h264 without scaling or audio', () => {
 
   assertEquals(args, [
     ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-hwaccel', 'cuda'],
     ...['-i', 'in.mp4'],
     ...['-map', '0:0'],
-    ...['-c:v', 'h264_nvenc', '-preset', 'p5'],
+    ...['-vf', 'format=nv12|yuv420p'],
+    ...['-c:v', 'h264_nvenc', '-preset', 'p1'],
     ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '1500000', '-bufsize', '3000000'],
-    ...['-profile:v', 'high', '-pix_fmt', 'yuv420p'],
+    ...['-profile:v', 'high'],
     '-an',
     ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
     ...['-movflags', '+faststart'],
@@ -506,11 +516,11 @@ Deno.test('encodeArgs: encoding h264 without scaling or audio', () => {
   ]);
 });
 
-Deno.test('encodeArgs never asks for AV1 or Opus', () => {
+Deno.test('encodeArgs never encodes to AV1 or Opus', () => {
   const plans: readonly EncodePlan[] = [
-    plan(source({ codec: 'av1' }, { codec: 'opus' }), 'h265'),
-    plan(source({ codec: 'av1' }, { codec: 'opus' }), 'h264'),
-    plan(source({ codec: 'hevc' }), 'h265'),
+    planEncode(source({ codec: 'av1' }, { codec: 'opus' }), 'h265'),
+    planEncode(source({ codec: 'av1' }, { codec: 'vorbis' }), 'h264'),
+    planEncode(source({ codec: 'hevc' }), 'h265'),
   ];
 
   for (const each of plans) {

@@ -1,4 +1,4 @@
-/** The download and encode pipeline: yt-dlp, then exactly one ffmpeg pass. */
+/** The download and encode pipeline: yt-dlp, then exactly one ffmpeg pass, which copies whatever it can. */
 
 import { basename, extname, join } from '@std/path';
 import type { Logger, Media, MediaFile, MediaOptions } from './types.ts';
@@ -13,7 +13,7 @@ import {
 } from './ffmpeg.ts';
 import { megabytes, SECOND, seconds } from './format.ts';
 import { createLimiter } from './limit.ts';
-import { download, probe } from './ytdlp.ts';
+import { download, probe, type Purpose } from './ytdlp.ts';
 
 /** Downloads go one level down, so the finished file can keep the download's name. */
 const SOURCE_DIR = 'source';
@@ -45,10 +45,14 @@ const outputPath = (dir: string, source: string, extension: string): string =>
 export const createMedia = (options: MediaOptions, log: Logger): Media => {
   const limit = createLimiter(CONCURRENT_JOBS);
 
-  const fetchSource = async (url: string, dir: string): Promise<Source> => {
-    const path = await download(url, join(dir, SOURCE_DIR), options);
+  const fetchSource = async (url: string, dir: string, purpose: Purpose): Promise<Source> => {
+    const started = performance.now();
+    const path = await download(url, join(dir, SOURCE_DIR), options, purpose);
+    const elapsed = (performance.now() - started) / SECOND;
     const source = { path, probe: await probeFile(path) };
-    log.info(`downloaded ${basename(path)}: ${describeProbe(source.probe)}`);
+    log.info(
+      `downloaded ${basename(path)} in ${seconds(elapsed)}: ${describeProbe(source.probe)}`,
+    );
     return source;
   };
 
@@ -68,8 +72,8 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
 
     video: (url, dir) =>
       limit(async () => {
-        const source = await fetchSource(url, dir);
-        const plan = planEncode(source.probe, options);
+        const source = await fetchSource(url, dir, 'video');
+        const plan = planEncode(source.probe, options.codec);
         log.info(`plan for ${basename(source.path)}: ${describePlan(plan)}`);
         // Even a plan that copies both streams goes through ffmpeg: the remux is cheap
         // and it is what guarantees faststart, the hvc1 tag and a container with nothing extra in it.
@@ -79,7 +83,7 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
 
     gif: (url, dir) =>
       limit(async () => {
-        const source = await fetchSource(url, dir);
+        const source = await fetchSource(url, dir, 'gif');
         const output = outputPath(dir, source.path, 'avif');
         return await produce(output, gifArgs(source.path, output));
       }),

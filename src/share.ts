@@ -3,12 +3,12 @@
 import { HOUR, megabytes, SECOND } from './format.ts';
 import { createMemo } from './memo.ts';
 import { withTempDir } from './process.ts';
-import type { Encoding, Logger, Media, Share, Store, VideoInfo } from './types.ts';
+import type { Codec, Logger, Media, Share, Store, VideoInfo } from './types.ts';
 
 export type ShareDeps = Readonly<{
   media: Media;
-  /** What `media.video` produces. Part of every object's key. */
-  encoding: Encoding;
+  /** The codec `media` encodes to. Part of every object's key. */
+  codec: Codec;
   store: Store;
   log: Logger;
 }>;
@@ -17,12 +17,17 @@ export type ShareDeps = Readonly<{
 const safe = (text: string): string => text.replace(/[^A-Za-z0-9_-]/g, '_');
 
 /**
- * Pure. The key a video is stored under: `<extractor>-<id>-<codec>-<quality>.mp4`, e.g.
- * `youtube-dQw4w9WgXcQ-h265-low.mp4`. The encoding is in the name so a change of codec or
- * tier makes new objects instead of serving the ones made before it.
+ * Pure. The key a video is stored under: `<extractor>-<id>-<codec>.mp4`, e.g.
+ * `youtube-dQw4w9WgXcQ-h265.mp4`.
+ *
+ * The key has to be known before anything is downloaded, so it is made of what was asked
+ * for and nothing that is only found out later. `codec` is the configured one, the codec a
+ * video is encoded to if it needs encoding: the file itself may be the site's own H.264.
+ * It is in the name so a change of `VIDEO_CODEC` makes new objects instead of serving the
+ * ones made before it.
  */
-export const objectKey = (info: VideoInfo, { codec, quality }: Encoding): string =>
-  `${safe(info.extractor.toLowerCase())}-${safe(info.id)}-${codec}-${quality}.mp4`;
+export const objectKey = (info: VideoInfo, codec: Codec): string =>
+  `${safe(info.extractor.toLowerCase())}-${safe(info.id)}-${codec}.mp4`;
 
 /**
  * What goes wrong with the store is the owner's to read in the log. The original names the
@@ -34,7 +39,7 @@ const stored = <T>(work: Promise<T>): Promise<T> =>
   });
 
 export const createShare = (deps: ShareDeps): Share => {
-  const { media, encoding, store, log } = deps;
+  const { media, codec, store, log } = deps;
 
   // A failure is remembered briefly, so a refreshed page or a repeated command cannot restart
   // a failing download every few seconds.
@@ -65,12 +70,12 @@ export const createShare = (deps: ShareDeps): Share => {
 
   return {
     probe: (url) => probes(url, () => media.probe(url)),
-    videoUrl: (info) => store.url(objectKey(info, encoding)),
+    videoUrl: (info) => store.url(objectKey(info, codec)),
     // The memo's promise is returned as is: it always has a handler attached, so a failure
     // after every waiter has gone cannot become an unhandled rejection. Wrapping it in another
     // async function would create a new promise without one.
     publish: (info) => {
-      const key = objectKey(info, encoding);
+      const key = objectKey(info, codec);
       return publishes(key, () => publishOnce(info, key));
     },
   };

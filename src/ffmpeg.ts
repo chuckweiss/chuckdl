@@ -1,6 +1,6 @@
 /** ffprobe and ffmpeg: what a file is, what to do with it, and the arguments that do it. */
 
-import type { Codec, Encoding, Quality } from './types.ts';
+import type { Codec } from './types.ts';
 import { MINUTE } from './format.ts';
 import { isRecord, positive, text } from './narrow.ts';
 import { run } from './process.ts';
@@ -8,33 +8,44 @@ import { run } from './process.ts';
 const FFMPEG = 'ffmpeg';
 const FFPROBE = 'ffprobe';
 
-type Tier = Readonly<{
-  /** Cap on the smaller dimension, so portrait video is capped by its width. */
-  maxShortSide: number;
-  video: Readonly<Record<Codec, Readonly<{ cq: number; maxBitrate: number }>>>;
-  audio: Readonly<{ bitrate: number; copyUpTo: number }>;
-}>;
+/**
+ * The largest file Discord will play from a link. Discord does not play the link itself: it
+ * plays it through its own media proxy, and the proxy refuses large files. Measured with files
+ * on the R2 domain: 479 MB plays, 564 MB gets a player that fails with "source not supported",
+ * and 847 MB gets no player at all. 475 MB is the largest size seen to play, rounded down, so a
+ * download over it is encoded even when its codec could have been kept.
+ */
+const MAX_PLAYABLE_BYTES = 475_000_000;
 
-/** One row per quality tier. Bitrates are in bits per second. */
-const TIERS: Readonly<Record<Quality, Tier>> = {
-  low: {
-    // The same cap yt-dlp is asked for, so most downloads need no scaling.
-    maxShortSide: 720,
-    video: {
-      // cq 32: 1.0-1.4 Mbit/s at VMAF 91-93 on ordinary 720p60, about 40% under the h264 it came from.
-      // 2 Mbit/s: a rally onboard wants 3.4 Mbit/s at cq 32 and still scores VMAF 87 held to this.
-      h265: { cq: 32, maxBitrate: 2_000_000 },
-      // The same cq scores the same as h265 for about 20% more bits, hence the higher ceiling.
-      h264: { cq: 32, maxBitrate: 2_500_000 },
-    },
-    // 96k is plenty for stereo AAC-LC. Web AAC is 128k nominal and not worth a second lossy pass
-    // to save 32k, while a 384k 5.1 track is, so anything up to 160k is copied.
-    audio: { bitrate: 96_000, copyUpTo: 160_000 },
-  },
+/**
+ * Cap on the smaller dimension of anything encoded here, so portrait video is capped by its
+ * width. yt-dlp is asked for the same cap when it knows the download will be encoded.
+ */
+const MAX_SHORT_SIDE = 720;
+
+/**
+ * What an encode aims for, per codec. Bitrates are in bits per second.
+ *
+ * cq 32 was chosen with a slower preset: 1.0-1.4 Mbit/s at VMAF 91-93 on ordinary 720p60.
+ * The ceilings: a rally onboard wants 3.4 Mbit/s of h265 at cq 32 and still scores VMAF 87 held
+ * to 2 Mbit/s, and h264 needs about 20% more bits for the same score.
+ */
+const TARGET: Readonly<Record<Codec, Readonly<{ cq: number; maxBitrate: number }>>> = {
+  h265: { cq: 32, maxBitrate: 2_000_000 },
+  h264: { cq: 32, maxBitrate: 2_500_000 },
 };
 
-/** p7 scored within 0.3 VMAF of p5 at the same size and took 2.3 times as long. */
-const NVENC_PRESET = 'p5';
+/** Plenty for stereo AAC-LC. */
+const AUDIO_BITRATE = 96_000;
+
+/** Audio that plays everywhere a produced video does, so it is never encoded again. */
+const KEPT_AUDIO: readonly string[] = ['aac', 'opus'];
+
+/**
+ * The fastest preset. On 720p60 it encodes 1800 to 2100 frames a second where p5 managed 930,
+ * scores within 0.3 VMAF of it at the same cq and ceiling, and spends about 12% more bits.
+ */
+const NVENC_PRESET = 'p1';
 
 /** Rate-control window. Two seconds held a 60 s clip to 2017 kbit/s against a 2000 kbit/s ceiling. */
 const VBV_SECONDS = 2;
@@ -44,11 +55,24 @@ const ENCODER: Readonly<Record<Codec, string>> = { h264: 'h264_nvenc', h265: 'he
 /** 8-bit 4:2:0: of each codec's profiles, the one the most players decode. */
 const PROFILE: Readonly<Record<Codec, string>> = { h264: 'high', h265: 'main' };
 
-/** ffprobe's name for each codec. */
-const PROBED_CODEC: Readonly<Record<Codec, string>> = { h264: 'h264', h265: 'hevc' };
-
-/** 8-bit 4:2:0. Anything else (10-bit, 4:4:4) is re-encoded even when the codec matches. */
+/** 8-bit 4:2:0. Anything else (10-bit, 4:4:4) is encoded even when the codec could be kept. */
 const PLAYABLE_PIXEL_FORMATS: readonly string[] = ['yuv420p', 'yuvj420p'];
+
+/**
+ * Decoding on the GPU, with the frames handed back in system memory. Everything after the
+ * decoder (rotation, scaling, pixel format) is then the same whether the GPU could decode
+ * the source or not, and when it cannot (4:4:4 H.264, MJPEG, ProRes) ffmpeg decodes in
+ * software by itself. 4K60 AV1 down to 720p went from 283 to 409 frames a second with it.
+ * Keeping the frames on the GPU for scaling was no faster (407) and fails on those sources.
+ */
+const GPU_DECODE_ARGS: readonly string[] = ['-hwaccel', 'cuda'];
+
+/**
+ * What the encoder is fed. NVENC takes both as they are, and GPU-decoded frames arrive as
+ * nv12, so naming both saves converting every frame: 12 to 20% faster on 720p60 than
+ * forcing yuv420p.
+ */
+const ENCODER_INPUT_FORMAT = 'format=nv12|yuv420p';
 
 /** Height of the animated AVIF. Shorter sources keep their own height. */
 const GIF_HEIGHT = 480;
@@ -218,19 +242,24 @@ export const probeArgs = (path: string): string[] => [
 export const probeFile = async (path: string): Promise<MediaProbe> =>
   parseMediaProbe(JSON.parse(await run(FFPROBE, probeArgs(path), { timeoutMs: PROBE_TIMEOUT })));
 
+/** The codec of a stream that plays as it is, in our terms; undefined when it has to be encoded. */
+const keptCodec = (video: NonNullable<MediaProbe['video']>): Codec | undefined => {
+  if (!PLAYABLE_PIXEL_FORMATS.includes(video.pixelFormat ?? '')) return undefined;
+  if (video.codec === 'h264') return 'h264';
+  if (video.codec === 'hevc') return 'h265';
+  return undefined;
+};
+
 const planVideo = (
   video: NonNullable<MediaProbe['video']>,
+  bytes: number,
   codec: Codec,
-  tier: Tier,
 ): VideoPlan => {
-  const { cq, maxBitrate } = tier.video[codec];
-  const compliant = video.codec === PROBED_CODEC[codec] &&
-    Math.min(video.width, video.height) <= tier.maxShortSide &&
-    PLAYABLE_PIXEL_FORMATS.includes(video.pixelFormat ?? '') &&
-    video.bitrate !== undefined && video.bitrate <= maxBitrate;
-  if (compliant) return { kind: 'copy', codec };
+  const kept = keptCodec(video);
+  if (kept !== undefined && bytes <= MAX_PLAYABLE_BYTES) return { kind: 'copy', codec: kept };
 
-  const size = fitSize(video, tier.maxShortSide);
+  const { cq, maxBitrate } = TARGET[codec];
+  const size = fitSize(video, MAX_SHORT_SIDE);
   const resized = size.width !== video.width || size.height !== video.height;
   return {
     kind: 'encode',
@@ -243,27 +272,27 @@ const planVideo = (
   };
 };
 
-const planAudio = (audio: MediaProbe['audio'], tier: Tier): AudioPlan => {
+const planAudio = (audio: MediaProbe['audio']): AudioPlan => {
   if (!audio) return { kind: 'none' };
-  // An AAC track whose bitrate the container does not state is copied: nothing says it is too big.
-  const copyable = audio.codec === 'aac' && (audio.bitrate ?? 0) <= tier.audio.copyUpTo;
-  return copyable ? { kind: 'copy' } : { kind: 'encode', bitrate: tier.audio.bitrate };
+  return KEPT_AUDIO.includes(audio.codec)
+    ? { kind: 'copy' }
+    : { kind: 'encode', bitrate: AUDIO_BITRATE };
 };
 
 /**
- * Pure. Decides what one ffmpeg pass has to do to `probe` to make it a `target` video.
+ * Pure. Decides what one ffmpeg pass has to do to the download `probe` describes.
  *
- * The video is copied only when it is already in the target codec, within the tier's
- * resolution cap and bitrate ceiling, and 8-bit 4:2:0. Audio is copied when it is AAC
- * at a bitrate the tier can live with.
+ * The aim is to not encode at all. Video that is already H.264 or H.265 in 8-bit 4:2:0 is
+ * kept as it is, whatever its size and bitrate, and so is AAC or Opus audio. Anything else is
+ * encoded: video to `codec` at 720p at most, audio to AAC. A download too big for Discord to
+ * play is encoded as well, which is the one case where video that could be kept is not.
  */
-export const planEncode = (probe: MediaProbe, target: Encoding): EncodePlan => {
+export const planEncode = (probe: MediaProbe, codec: Codec): EncodePlan => {
   if (!probe.video) throw new Error('The download has no video stream');
-  const tier = TIERS[target.quality];
   return {
     videoStream: probe.video.index,
-    video: planVideo(probe.video, target.codec, tier),
-    audio: planAudio(probe.audio, tier),
+    video: planVideo(probe.video, probe.bytes, codec),
+    audio: planAudio(probe.audio),
   };
 };
 
@@ -272,8 +301,11 @@ const tagArgs = (codec: Codec): string[] => codec === 'h265' ? ['-tag:v', 'hvc1'
 
 const videoArgs = (plan: VideoPlan): string[] => {
   if (plan.kind === 'copy') return ['-c:v', 'copy', ...tagArgs(plan.codec)];
+  // Bilinear: 6% faster than lanczos from 4K, and sharpness is not what this encode is for.
+  const scale = plan.scale ? [`scale=${plan.scale.width}:${plan.scale.height}:flags=bilinear`] : [];
   return [
-    ...(plan.scale ? ['-vf', `scale=${plan.scale.width}:${plan.scale.height}:flags=lanczos`] : []),
+    '-vf',
+    [...scale, ENCODER_INPUT_FORMAT].join(','),
     '-c:v',
     ENCODER[plan.codec],
     '-preset',
@@ -291,8 +323,6 @@ const videoArgs = (plan: VideoPlan): string[] => {
     String(plan.maxBitrate * VBV_SECONDS),
     '-profile:v',
     PROFILE[plan.codec],
-    '-pix_fmt',
-    'yuv420p',
     ...tagArgs(plan.codec),
   ];
 };
@@ -307,6 +337,8 @@ const audioArgs = (plan: AudioPlan): string[] => {
 /** Pure. One ffmpeg pass from `input` to a faststart mp4 at `output`. */
 export const encodeArgs = (input: string, output: string, plan: EncodePlan): string[] => [
   ...QUIET_ARGS,
+  // An input option, so it goes before the input. A copy decodes nothing.
+  ...(plan.video.kind === 'encode' ? GPU_DECODE_ARGS : []),
   '-i',
   input,
   // By index, so this is the very stream the plan was made for, whatever else the file holds.

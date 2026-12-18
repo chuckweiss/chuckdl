@@ -6,10 +6,11 @@ import {
   parseProbeOutput,
   parseVideoInfo,
   probeArgs,
+  type Purpose,
   selectionArgs,
 } from './ytdlp.ts';
 
-const H265: MediaOptions = { codec: 'h265', quality: 'low' };
+const H265: MediaOptions = { codec: 'h265' };
 const URL_OK = 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
 
 /** Everything a Discord user could type that must never reach yt-dlp. */
@@ -27,28 +28,68 @@ const REFUSED_URLS: readonly string[] = [
   'http://localhost:8787/video',
 ];
 
-Deno.test('selectionArgs asks for the codec and passes cookies only when configured', () => {
+/** Spelled out, because the string is the behaviour: yt-dlp's choices with it were checked on real videos. */
+const KEPT = "[vcodec~=?'(?i)^(avc|hev|hvc|hevc|[hx][.]?26[45])'][height>0]";
+const VIDEO_FORMAT = [
+  `bv*${KEPT}+ba`,
+  `b${KEPT}`,
+  '(bv*[aspect_ratio>=?1][height<=?720]/bv*[width<=720])+ba',
+  'b[aspect_ratio>=?1][height<=?720]',
+  'b[width<=720]',
+  'bv*+ba',
+  'b',
+].join('/');
+
+Deno.test('selectionArgs: a video wants the best H.264 or H.265, a GIF a small rendition of anything', () => {
   const common = ['--use-extractors', 'default,-generic', '--no-playlist', '--playlist-items', '1'];
-  const cases: ReadonlyArray<readonly [MediaOptions, string[]]> = [
+  const cases: ReadonlyArray<readonly [MediaOptions, Purpose, string[]]> = [
     [
-      { codec: 'h264', quality: 'low' },
-      ['-S', 'res:720,vcodec:h264,acodec:aac', ...common],
+      { codec: 'h265' },
+      'video',
+      [
+        '-f',
+        VIDEO_FORMAT,
+        '-S',
+        'lang,res,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2',
+        ...common,
+      ],
     ],
     [
-      { codec: 'h265', quality: 'low' },
-      ['-S', 'res:720,vcodec:h265,acodec:aac', ...common],
+      { codec: 'h264' },
+      'video',
+      [
+        '-f',
+        VIDEO_FORMAT,
+        '-S',
+        'lang,res,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2',
+        ...common,
+      ],
+    ],
+    // No `-f`: yt-dlp's default takes the best of whatever the 720 cap leaves.
+    [{ codec: 'h265' }, 'gif', [
+      '-S',
+      'lang,res:720,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2',
+      ...common,
+    ]],
+    [
+      { codec: 'h265', cookiesFromBrowser: 'firefox' },
+      'gif',
+      [
+        ...['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h265,acodec:aac,channels:2'],
+        ...common,
+        ...['--cookies-from-browser', 'firefox'],
+      ],
     ],
     [
-      { codec: 'h265', quality: 'low', cookiesFromBrowser: 'firefox' },
-      ['-S', 'res:720,vcodec:h265,acodec:aac', ...common, '--cookies-from-browser', 'firefox'],
-    ],
-    [
-      { codec: 'h264', quality: 'low', cookiesFromBrowser: '' },
-      ['-S', 'res:720,vcodec:h264,acodec:aac', ...common],
+      { codec: 'h264', cookiesFromBrowser: '' },
+      'gif',
+      ['-S', 'lang,res:720,fps,hdr:sdr,vcodec:h264,acodec:aac,channels:2', ...common],
     ],
   ];
 
-  for (const [options, expected] of cases) assertEquals(selectionArgs(options), expected);
+  for (const [options, purpose, expected] of cases) {
+    assertEquals(selectionArgs(options, purpose), expected);
+  }
 });
 
 Deno.test('probeArgs prints JSON and puts the url last, behind --', () => {
@@ -62,13 +103,13 @@ Deno.test('probeArgs prints JSON and puts the url last, behind --', () => {
     '--match-filters',
     '!is_live',
   ]);
-  // Same selection as the download, so the probed size is the downloaded size.
-  assertEquals(selectionArgs(H265).every((arg) => args.includes(arg)), true);
+  // Same selection as the video download, so the probed size is the downloaded size.
+  assertEquals(selectionArgs(H265, 'video').every((arg) => args.includes(arg)), true);
 });
 
 Deno.test('downloadArgs keeps every file in the given directory and puts the url last, behind --', () => {
   const dir = 'C:\\Temp\\chuckdl_abc\\source';
-  const args = downloadArgs(URL_OK, dir, { ...H265, cookiesFromBrowser: 'firefox' });
+  const args = downloadArgs(URL_OK, dir, { ...H265, cookiesFromBrowser: 'firefox' }, 'video');
   const valueOf = (flag: string): string | undefined => args[args.indexOf(flag) + 1];
 
   assertEquals(args.slice(-2), ['--', URL_OK]);
@@ -78,6 +119,8 @@ Deno.test('downloadArgs keeps every file in the given directory and puts the url
   assertEquals(valueOf('--merge-output-format'), 'mp4');
   assertEquals(valueOf('--print'), 'after_move:%(filepath)j');
   assertEquals(valueOf('--cookies-from-browser'), 'firefox');
+  assertEquals(valueOf('-f'), VIDEO_FORMAT);
+  assertEquals(downloadArgs(URL_OK, dir, H265, 'gif').includes('-f'), false);
   for (const flag of ['--no-simulate', '--restrict-filenames', '--no-cache-dir', '--no-progress']) {
     assertEquals(args.includes(flag), true, flag);
   }
@@ -86,7 +129,7 @@ Deno.test('downloadArgs keeps every file in the given directory and puts the url
 Deno.test('urls that are not http(s) are refused before any arguments exist', () => {
   for (const url of REFUSED_URLS) {
     assertThrows(() => probeArgs(url, H265), Error, 'Not an http(s) URL', url);
-    assertThrows(() => downloadArgs(url, 'dir', H265), Error, 'Not an http(s) URL', url);
+    assertThrows(() => downloadArgs(url, 'dir', H265, 'video'), Error, 'Not an http(s) URL', url);
   }
   for (const url of ['http://example.com/v', 'https://example.com/v?x=--exec']) {
     assertEquals(probeArgs(url, H265).slice(-2), ['--', url]);
@@ -102,7 +145,7 @@ Deno.test('yt-dlp is handed the normalised url, without line breaks or a fragmen
   ];
   for (const [url, expected] of cases) {
     assertEquals(probeArgs(url, H265).slice(-2), ['--', expected]);
-    assertEquals(downloadArgs(url, 'dir', H265).slice(-2), ['--', expected]);
+    assertEquals(downloadArgs(url, 'dir', H265, 'video').slice(-2), ['--', expected]);
   }
 });
 

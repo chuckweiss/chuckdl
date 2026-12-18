@@ -1,7 +1,7 @@
 # chuckdl
 
 A Discord bot that downloads videos with yt-dlp and posts them in a form Discord plays inline.
-It runs on a Windows PC with an NVIDIA GPU, which it uses for encoding.
+It runs on a Windows PC with an NVIDIA GPU, which it uses for the encoding it cannot avoid.
 Written in Deno with discordeno.
 
 ```
@@ -14,7 +14,15 @@ Written in Deno with discordeno.
 | `file` | The video is uploaded to Discord as an attachment. Default while R2 is not configured.                                                             |
 | `gif`  | A silent, looping animation (animated AVIF) uploaded as an attachment.                                                                             |
 
-Every video ends up as a small mp4: at most 720p (the cap is on the shorter side, so portrait video is at most 720 wide), H.265 by default, at a low bitrate. A download that already fits is not re-encoded, only repackaged. `VIDEO_CODEC=h264` switches every video to H.264. H.265 is the default because it is smaller and saves to iPhone Photos; whether every Discord client plays it inline is one of the experiments under "How to test".
+The bot is built to be fast, and the fastest encode is none. It downloads the best rendition the site has in H.264 or H.265 (resolution first, then frame rate; on YouTube that means up to 1080p) and only repackages it as an mp4 that starts playing before it has finished loading. AAC and Opus audio are kept as they are too. Ten minutes of 1080p from YouTube take about 11 seconds, nearly all of it the download.
+
+A video is encoded only when one of these is true:
+
+- The site has it in neither codec. Then a rendition of at most 720p is downloaded, since it will be encoded anyway.
+- It is not 8-bit 4:2:0 (10-bit HDR phone footage, for example), which not every player handles.
+- The download is over 475 MB. Discord plays a link through its own media proxy, and the proxy refuses big files: a 479 MB file plays, a 564 MB file does not.
+
+An encode is made for speed, not looks: at most 720p (the cap is on the shorter side, so portrait video is at most 720 wide), at a low bitrate, decoded and encoded on the GPU. Ten minutes of 720p60 take about 18 seconds; 4K is the slow case, at about 7 times real time. Its codec is the one `VIDEO_CODEC` names: H.265 by default, because it is smaller and saves to iPhone Photos, or `h264`. `VIDEO_CODEC` changes nothing about a video that is kept as it is. Whether every Discord client plays H.265 inline is one of the experiments under "How to test".
 
 With the optional page server you can also paste `https://<link host>/<LINK_KEY>/<video url>` into any chat, even one the bot is not in, and Discord embeds the video.
 
@@ -145,7 +153,7 @@ https://dl.example.com/<LINK_KEY>/https://www.youtube.com/watch?v=abc
 - Discord caches a preview for about 30 minutes. To make it fetch again, add the reserved parameter `_`: `?_=2`, or `&_=2` if the URL already has a query. The server strips it.
 - Discord's crawler gets a page of Open Graph tags whose `og:video` points at the mp4 on `https://v.example.com`. The server waits up to about 5 s for the video, since Discord gives the whole preview about 10 s.
 - A browser is redirected (302) to the mp4 once it is ready. Until then it gets a "processing" page (status 503) that refreshes itself.
-- Files are named `<extractor>-<id>-<codec>-<quality>.mp4`, for example `youtube-dQw4w9WgXcQ-h265-low.mp4`. A video already in the bucket is not downloaded again; the same video in another codec is another file, so changing `VIDEO_CODEC` never serves old ones.
+- Files are named `<extractor>-<id>-<codec>.mp4`, for example `youtube-dQw4w9WgXcQ-h265.mp4`. A video already in the bucket is not downloaded again. The codec in the name is the configured `VIDEO_CODEC`, not necessarily what is in the file (a video kept as the site had it may be H.264 under an `h265` name): the name has to be known before anything is downloaded. Changing `VIDEO_CODEC` therefore never serves files made before the change.
 
 ## Run at startup on Windows
 
@@ -198,11 +206,11 @@ Then repeat against `https://dl.example.com/...` to test the tunnel.
 
 Manual experiments in Discord:
 
-| Question                                                                                                            | How to run it                                                                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Does the embed appear when the video is not ready within the 10 s budget, given that width and height are declared? | Paste a link to a long video (20+ minutes) that is not in the bucket yet. Note whether the embed shows, and whether it plays once the bot logs the upload. Re-post with `?_=2` if it did not.                                                                                                              |
-| H.265 vs H.264: plays on Discord desktop, iOS and Android, and saves to iPhone Photos?                              | Share one video with the default (`h265`), restart with `VIDEO_CODEC=h264`, share the same video again (each codec is stored as its own file). On each client: does it play inline? On iPhone: long-press, save, check it lands in Photos and plays.                                                       |
-| Files over 50 MB: inline embed or plain link?                                                                       | Share a long video and check the stored size in the R2 dashboard. Note whether Discord embeds it or shows a bare link. The bot limits no file's size; this experiment decides whether it should. (As an attachment, Discord itself refuses a file over the chat's upload limit, and the bot then says so.) |
+| Question                                                                                                            | How to run it                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Does the embed appear when the video is not ready within the 10 s budget, given that width and height are declared? | Paste a link to a long video (20+ minutes) that is not in the bucket yet. Note whether the embed shows, and whether it plays once the bot logs the upload. Re-post with `?_=2` if it did not.                                                                                                                                                                                                     |
+| H.265 vs H.264: plays on Discord desktop, iOS and Android, and saves to iPhone Photos?                              | Use a video the bot has to encode, or both runs produce the same H.264 file: one that downloads as more than 475 MB (about 25 minutes of 1080p from YouTube) does it. Share it with the default (`h265`), restart with `VIDEO_CODEC=h264`, share it again (each is stored as its own file). On each client: does it play inline? On iPhone: long-press, save, check it lands in Photos and plays. |
+| Does an encoded video still fit?                                                                                    | Nothing holds the result of an encode under 475 MB: at its ceiling of 2 Mbit/s that is about half an hour of video. Share something longer, check the stored size in the R2 dashboard and whether Discord plays it. (As an attachment, Discord itself refuses a file over the chat's upload limit, and the bot then says so.)                                                                     |
 
 ## How it is put together
 
