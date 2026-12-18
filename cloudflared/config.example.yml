@@ -4,7 +4,7 @@
 # host (v.example.com) is NOT in this file: it is the R2 bucket's custom domain
 # and Cloudflare serves it from R2 directly.
 #
-# Setup, in an administrator PowerShell (see README, "Tunnel"):
+# Setup, in an administrator PowerShell (see README, "5. Create the tunnel"):
 #
 #   cloudflared tunnel login                     # pick your domain; writes cert.pem
 #   cloudflared tunnel create chuckdl            # prints the tunnel id, writes <id>.json

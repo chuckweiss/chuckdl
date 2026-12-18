@@ -14,7 +14,7 @@ Written in Deno with discordeno.
 | `file` | The video is uploaded to Discord as an attachment. Default while R2 is not configured.                                                             |
 | `gif`  | A silent, looping animation (animated AVIF) uploaded as an attachment.                                                                             |
 
-Every video is re-encoded to 720p H.265 at a low bitrate, so files are small and save to iPhone Photos.
+Every video ends up as a small mp4: at most 720p (the cap is on the shorter side, so portrait video is at most 720 wide), H.265 by default, at a low bitrate. A download that already fits is not re-encoded, only repackaged. `VIDEO_CODEC=h264` switches every video to H.264. H.265 is the default because it is smaller and saves to iPhone Photos; whether every Discord client plays it inline is one of the experiments under "How to test".
 
 With the optional page server you can also paste `https://<link host>/<LINK_KEY>/<video url>` into any chat, even one the bot is not in, and Discord embeds the video.
 
@@ -27,7 +27,8 @@ With the optional page server you can also paste `https://<link host>/<LINK_KEY>
    copy .env.example .env
    ```
 4. Start it: `deno task start`. The bot registers `/dl` on startup.
-5. Install the app. On the **Installation** page, enable **Guild Install** (scopes `applications.commands` and `bot`) and, if you want `/dl` everywhere, **User Install** (scope `applications.commands`). Open the install link it shows.
+5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket and, with `BROWSER_PROFILE` set, downloads made with your browser's logins. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
+6. Install the app. On the **Installation** page, enable **Guild Install** (scopes `applications.commands` and `bot`) and, if you want `/dl` everywhere, **User Install** (scope `applications.commands`). Open the install link it shows.
 
 Never run a second copy (`deno task dev`, a worktree) with the same token while the live bot is up. Both would answer the same commands.
 
@@ -69,7 +70,7 @@ Without a domain: in the same **Settings** tab, enable the **Public Development 
 1. In the bucket's **Settings**, find **Object Lifecycle Rules** and **Add rule**.
 2. Name it, leave the prefix empty (whole bucket), and set objects to be deleted **7 days** after upload. Save.
 
-The unit is days, not minutes; R2 removes expired objects within about a day after they expire. Deleting is harmless for links through `dl.example.com`: the next request finds the file missing and downloads it again. Old `/dl` replies that point straight at `v.example.com` stop playing once their file is gone. Pick more days if that bothers you; storage is cheap.
+The unit is days, not minutes; R2 removes expired objects within about a day after they expire. Once a file is gone, everything Discord already shows for it stops playing: old `/dl` replies, and embeds made from `dl.example.com` links too, because both point straight at the mp4 on `v.example.com`. What a `dl.example.com` link adds is that it can be brought back: open it or paste it again and the video is downloaded and stored again (the bot remembers for up to an hour that a file was there, so right after a deletion give it that long). Pick more days if that bothers you; storage is cheap.
 
 ### 4. Create the R2 API token
 
@@ -142,9 +143,9 @@ https://dl.example.com/<LINK_KEY>/https://www.youtube.com/watch?v=abc
 
 - Paste the video URL as is, query string included. A collapsed `https:/`, a fully percent-encoded URL, or a URL without `https://` all work.
 - Discord caches a preview for about 30 minutes. To make it fetch again, add the reserved parameter `_`: `?_=2`, or `&_=2` if the URL already has a query. The server strips it.
-- Discord's crawler gets a page of Open Graph tags whose `og:video` points at `https://v.example.com/<extractor>-<id>.mp4`. The server waits up to about 5 s for the video, since Discord gives the whole preview about 10 s.
+- Discord's crawler gets a page of Open Graph tags whose `og:video` points at the mp4 on `https://v.example.com`. The server waits up to about 5 s for the video, since Discord gives the whole preview about 10 s.
 - A browser is redirected (302) to the mp4 once it is ready. Until then it gets a "processing" page (status 503) that refreshes itself.
-- Files are named `<extractor>-<id>.mp4`, for example `youtube-dQw4w9WgXcQ.mp4`. A video already in the bucket is not downloaded again.
+- Files are named `<extractor>-<id>-<codec>-<quality>.mp4`, for example `youtube-dQw4w9WgXcQ-h265-low.mp4`. A video already in the bucket is not downloaded again; the same video in another codec is another file, so changing `VIDEO_CODEC` never serves old ones.
 
 ## Run at startup on Windows
 
@@ -162,6 +163,14 @@ To create one from scratch in Task Scheduler (**Create Task**, not Create Basic 
 cloudflared runs as its own Windows service and needs no task.
 
 The bot updates yt-dlp itself (`yt-dlp -U`) at startup and once a day. Deno packages are updated by hand: `deno task update`, then `deno task check` and `deno task test`.
+
+What the bot does so it can be left alone:
+
+- If Discord cannot be reached at startup (the PC often boots before its network is up), it keeps trying for about half an hour. After that, or at once when Discord refuses the token, it exits with code 1.
+- Anything that stops it is written to the log first: a bad configuration, a failed start, an uncaught exception. The log is `chuckdl.log` in the repo folder unless `LOG_FILE` says otherwise; once it passes about 5 MB it is moved to `chuckdl.log.1`, replacing the one before.
+- Every external step has a deadline, so a stuck download cannot hold a video forever: 2 minutes for a yt-dlp probe, 30 for a download, 30 for an encode, 15 for an upload to R2.
+- Two downloads run at a time; the rest wait their turn.
+- At startup it removes `chuckdl_*` temp directories left by an earlier run that was killed mid-download.
 
 ## How to test
 
@@ -189,11 +198,11 @@ Then repeat against `https://dl.example.com/...` to test the tunnel.
 
 Manual experiments in Discord:
 
-| Question                                                                                                            | How to run it                                                                                                                                                                                                                               |
-| ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Does the embed appear when the video is not ready within the 10 s budget, given that width and height are declared? | Paste a link to a long video (20+ minutes) that is not in the bucket yet. Note whether the embed shows, and whether it plays once the bot logs the upload. Re-post with `?_=2` if it did not.                                               |
-| H.265 vs H.264: plays on Discord desktop, iOS and Android, and saves to iPhone Photos?                              | Share one video with the default (`h265`), restart with `VIDEO_CODEC=h264`, share a different video (the same one is already stored). On each client: does it play inline? On iPhone: long-press, save, check it lands in Photos and plays. |
-| Files over 50 MB: inline embed or plain link?                                                                       | Share a long video and check the stored size in the R2 dashboard. Note whether Discord embeds it or shows a bare link. Nothing limits file size yet; this experiment decides whether something should.                                      |
+| Question                                                                                                            | How to run it                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Does the embed appear when the video is not ready within the 10 s budget, given that width and height are declared? | Paste a link to a long video (20+ minutes) that is not in the bucket yet. Note whether the embed shows, and whether it plays once the bot logs the upload. Re-post with `?_=2` if it did not.                                                                                                              |
+| H.265 vs H.264: plays on Discord desktop, iOS and Android, and saves to iPhone Photos?                              | Share one video with the default (`h265`), restart with `VIDEO_CODEC=h264`, share the same video again (each codec is stored as its own file). On each client: does it play inline? On iPhone: long-press, save, check it lands in Photos and plays.                                                       |
+| Files over 50 MB: inline embed or plain link?                                                                       | Share a long video and check the stored size in the R2 dashboard. Note whether Discord embeds it or shows a bare link. The bot limits no file's size; this experiment decides whether it should. (As an attachment, Discord itself refuses a file over the chat's upload limit, and the bot then says so.) |
 
 ## How it is put together
 
@@ -202,7 +211,10 @@ Manual experiments in Discord:
 | `main.ts`        | Wiring: reads env, builds everything, starts the bot and the link server |
 | `src/config.ts`  | Environment variables to a typed `Config`                                |
 | `src/log.ts`     | Console and file logger                                                  |
-| `src/process.ts` | Run a program without a shell; scoped temp directory                     |
+| `src/process.ts` | Run a program without a shell, with a deadline; scoped temp directories  |
+| `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs                    |
+| `src/format.ts`  | Time units; sizes, durations and error messages as text                  |
+| `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                  |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                     |
 | `src/ffmpeg.ts`  | ffprobe, encode planning, ffmpeg argument lists                          |
 | `src/media.ts`   | The download-then-encode pipeline                                        |
