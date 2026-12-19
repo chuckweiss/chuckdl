@@ -22,7 +22,7 @@ import {
 } from 'discordeno';
 import { uploadBudget } from './budget.ts';
 import { MINUTE, SECOND, seconds, span, userMessage } from './format.ts';
-import { isRecord, parseHttpUrl, positive } from './narrow.ts';
+import { isLocalLink, isRecord, parseHttpUrl, positive } from './narrow.ts';
 import { withTempDir } from './process.ts';
 import { atSpeed, MAX_SPEED, MIN_SPEED, NORMAL_SPEED, parseSpeed } from './speed.ts';
 import { isTorrentLink, parseMagnetLink, shortLink } from './torrent.ts';
@@ -159,6 +159,14 @@ export const parseRequest = (data: CommandData, canShare: boolean): ParseResult 
     data.options?.find((candidate) => candidate.name === name)?.value;
 
   const given = option('url');
+  if (typeof given === 'string' && isLocalLink(given)) {
+    // With no list of sites, this is the one thing a link may not be: a way into the network
+    // the bot runs in, for whoever can run its command.
+    return {
+      ok: false,
+      message: 'That address is on a private network, and the bot only fetches from the internet.',
+    };
+  }
   const url = typeof given === 'string' ? parseHttpUrl(given) ?? parseMagnetLink(given) : undefined;
   if (url === undefined) {
     return {

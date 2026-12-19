@@ -91,6 +91,26 @@ A torrent's own file names never reach the disk: the download is saved under a n
 
 Measured on the Blender Foundation's open films: Sintel (129 MB, 15 minutes of H.264) took 22 seconds from a magnet link whose own trackers were dead, kept as it was. Big Buck Bunny (276 MB of 1080p) took 31 seconds, 14 of them the encode to 720p, and came out at 93 MB.
 
+### Any other link
+
+`url` takes any web address, not only the sites yt-dlp knows by name (about 1,800 of them). For the rest, yt-dlp's catch-all looks at what is there:
+
+- **A link straight to a video file** (`https://example.com/clip.mp4`) is downloaded as it is.
+- **A page with a video in it** gives the first one found: a `<video>` tag, an embedded player, or the video the page names for link previews.
+- From there it is a video like any other: kept or encoded to fit, in all three modes and at any speed.
+
+What it cannot do:
+
+- **A site behind a bot check.** Where Cloudflare or the like asks to "verify you are human", yt-dlp is answered with a 403 and the bot reports that. yt-dlp has a setting to pose as a browser (`--impersonate`); the bot does not use it.
+- **A page that builds its player with scripts.** The catch-all reads the page as it is sent and runs nothing.
+- **A picture.** A `.gif` or `.webp` file is an image, not a video, and yt-dlp does not take it.
+
+A site yt-dlp knows numbers its videos, and the catch-all has only the address. So what it finds is stored under the site and a digest of the whole address (`video/generic-example_com-c85178e8c7cc127d`): the same address is the same video, and one video under two addresses is stored twice.
+
+**The bot's own network is off limits.** It fetches from inside your home network, for anyone who can run `/dl`. A link to a private or loopback address (`192.168.x.x`, `10.x.x.x`, `127.0.0.1` in any spelling), to a name without a dot, or to a name ending in `.local`, `.lan`, `.home` and the like is refused before anything is fetched. This reads the link and nothing else: a public address that redirects into the network, or a public name that resolves to a private address, is not caught.
+
+Measured: a direct link to a 62 MB mp4 took 10 seconds, and a page with a `<video>` tag 5.
+
 ## Quick start (upload only)
 
 1. Install the tools: `deno task setup`. It installs yt-dlp, ffmpeg and aria2 with winget. Open a new terminal afterwards so they are on `PATH`. Deno itself must already be installed.
@@ -100,7 +120,7 @@ Measured on the Blender Foundation's open films: Sintel (129 MB, 15 minutes of H
    copy .env.example .env
    ```
 4. Start it: `deno task start`. The bot registers `/dl` on startup.
-5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket, torrents downloaded from your address and, with `BROWSER_PROFILE` set, downloads made with your browser's logins. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
+5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket, a PC that fetches any web address they name, torrents downloaded from your address and, with `BROWSER_PROFILE` set, downloads made with your browser's logins. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
 6. Install the app. On the **Installation** page, enable **Guild Install** (scopes `applications.commands` and `bot`) and, if you want `/dl` everywhere, **User Install** (scope `applications.commands`). Open the install link it shows.
 
 Never run a second copy (`deno task dev`, a worktree) with the same token while the live bot is up. Both would answer the same commands.
@@ -173,6 +193,7 @@ The bot replies with `[title](https://v.example.com/video/youtube-dQw4w9WgXcQ)`.
 - The names say nothing about the codec, so changing `VIDEO_CODEC` does not remake videos that are already stored. They are replaced once the lifecycle rule has removed them.
 - A video at another speed is three objects of its own, one folder down: `video/2x/youtube-dQw4w9WgXcQ` and the same with `.mp4` and `.jpg`. A GIF is `gif/2x/youtube-dQw4w9WgXcQ.avif`.
 - A video out of a torrent is named after the torrent's hash and the file's number in it: `video/torrent-08ada5a7a6183aae1e09d831df6748d566095a10-6`.
+- A video from a site yt-dlp does not know by name is named after the site and a digest of its address: `video/generic-example_com-c85178e8c7cc127d`.
 
 ## Run at startup on Windows
 
@@ -206,6 +227,8 @@ What the bot does so it can be left alone:
 | `E2E_URL=<video url> deno test -A src/media_e2e_test.ts` | The real pipeline: yt-dlp download, ffmpeg/NVENC encode, output codec and size |
 | `E2E_TORRENT=1 deno test -A src/torrent_e2e_test.ts`     | The real aria2c against a tracker and a seeder the test starts on this machine |
 
+`E2E_URL` has to be a video whose length the site states, which YouTube does and a bare file link does not: the test checks what is known before the download.
+
 In PowerShell, set the variable first:
 
 ```powershell
@@ -233,7 +256,7 @@ Manual experiments in Discord:
 | `src/config.ts`  | Environment variables to a typed `Config`                               |
 | `src/log.ts`     | Console and file logger                                                 |
 | `src/process.ts` | Run a program without a shell, with a deadline; scoped temp directories |
-| `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs                   |
+| `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs, private networks |
 | `src/format.ts`  | Time units; sizes, durations and error messages as text                 |
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
 | `src/speed.ts`   | What a playback speed may be, and how it is written                     |

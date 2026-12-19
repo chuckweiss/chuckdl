@@ -150,7 +150,20 @@ Deno.test('parseRequest', async (t) => {
     ['not a url', dl('cat videos'), true, 'That is not a link'],
     ['other scheme', dl('ftp://x.com/a'), true, 'That is not a link'],
     ['javascript', dl('javascript:alert(1)'), true, 'That is not a link'],
-    ['a machine on this network', dl('http://localhost:8787/a'), true, 'That is not a link'],
+    ['a machine on this network', dl('http://localhost:8787/a'), true, 'on a private network'],
+    ['the router', dl('http://192.168.1.1/'), true, 'on a private network'],
+    [
+      'this machine, written as a number',
+      dl('http://2130706433/a.mp4'),
+      true,
+      'on a private network',
+    ],
+    [
+      'a torrent file on this network',
+      dl('http://nas.local/a.torrent'),
+      true,
+      'on a private network',
+    ],
     ['link without sharing', dl('https://x.com/a', 'link'), false, 'Link sharing is not set up'],
     ['unknown mode', dl('https://x.com/a', 'mp3'), true, 'Unknown option'],
     // Discord checks the range itself, but a client with an old definition of the command may not.

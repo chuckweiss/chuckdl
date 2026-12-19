@@ -3,7 +3,7 @@
 import type { MediaOptions, VideoInfo } from './types.ts';
 import type { DownloadLimits, SizeLimit } from './budget.ts';
 import { MINUTE } from './format.ts';
-import { isRecord, parseHttpUrl, positive, text } from './narrow.ts';
+import { isLocalLink, isRecord, parseHttpUrl, positive, text } from './narrow.ts';
 import { run } from './process.ts';
 
 const YT_DLP = 'yt-dlp';
@@ -102,12 +102,14 @@ const BASE_ARGS: readonly string[] = [
 
 /**
  * The url as the trailing positional argument. It comes from Discord users, so it is
- * refused unless it is http(s), and it only ever follows `--`: yt-dlp can then never
- * read it as an option such as `--exec`.
+ * refused unless it is http(s) and on the internet, and it only ever follows `--`: yt-dlp can
+ * then never read it as an option such as `--exec`.
  */
 const urlArgs = (url: string): string[] => {
   const href = parseHttpUrl(url);
-  if (href === undefined) throw new Error(`Not an http(s) URL: ${url}`);
+  if (href === undefined || isLocalLink(href)) {
+    throw new Error(`Not an http(s) URL on the internet: ${url}`);
+  }
   return ['--', href];
 };
 
@@ -136,10 +138,12 @@ export const selectionArgs = (options: MediaOptions, wanted: Wanted): string[] =
     ? ['-f', videoFormat(wanted.limits), '-S', sortOrder(options)]
     : ['-S', sortOrder(options, wanted.shortSide)];
 
-/** One video from sites yt-dlp knows by name, with the browser's logins when configured. */
+/**
+ * One video from whatever is at the link, with the browser's logins when configured. No list
+ * of extractors is given, so yt-dlp uses them all: a site it knows by name, and failing that
+ * its catch-all, which takes a video file at the address itself or a player in the page there.
+ */
 const siteArgs = (options: MediaOptions): string[] => [
-  '--use-extractors',
-  'default,-generic',
   '--no-playlist',
   '--playlist-items',
   '1',
@@ -195,6 +199,35 @@ export const parseVideoInfo = (url: string, json: unknown): VideoInfo => {
   };
 };
 
+/** What a video is filed under when the catch-all found it, whichever part of it did. */
+const CATCH_ALL = 'generic';
+
+/**
+ * The names yt-dlp gives what its catch-all found, as opposed to a site it knows: `generic`
+ * for a file at the address or a player in the page, `html5` for a `<video>` tag in it, and
+ * `generic:` followed by more for the variations.
+ */
+const isCatchAll = (extractor: string): boolean =>
+  extractor === CATCH_ALL || extractor === 'html5' || extractor.startsWith(`${CATCH_ALL}:`);
+
+/**
+ * Pure. `info` under a name that is its own. A site yt-dlp knows numbers its videos, so its
+ * extractor and id name one video and no other. The catch-all has only the end of the address
+ * to go by: `clip` for `/clip.mp4` on every site there is, `watch` for every `/watch?v=`.
+ * Videos are stored and found again by that name, so one site's video would be handed out for
+ * another site's link. What the catch-all found is therefore named after its whole address:
+ * the site, for whoever reads the bucket, and a digest of the rest.
+ */
+export const byAddress = async (info: VideoInfo): Promise<VideoInfo> => {
+  if (!isCatchAll(info.extractor)) return info;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(info.url));
+  const short = Array.from(
+    new Uint8Array(digest).subarray(0, 8),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+  return { ...info, extractor: CATCH_ALL, id: `${new URL(info.url).hostname}-${short}` };
+};
+
 /** Pure. The video yt-dlp described on stdout; nothing at all means the filter skipped it. */
 export const parseProbeOutput = (url: string, stdout: string): VideoInfo => {
   if (stdout === '') throw new Error(`Nothing to download at ${url} (live streams are skipped)`);
@@ -218,10 +251,10 @@ export const parseDownloadOutput = (url: string, stdout: string): string => {
 
 /** Metadata only (`yt-dlp -j`). Downloads nothing. */
 export const probe = async (url: string, options: MediaOptions): Promise<VideoInfo> =>
-  parseProbeOutput(
+  await byAddress(parseProbeOutput(
     url,
     await run(YT_DLP, probeArgs(url, options), { timeoutMs: PROBE_TIMEOUT }),
-  );
+  ));
 
 /** Downloads `url` into `dir` and resolves to the downloaded file's path. */
 export const download = async (

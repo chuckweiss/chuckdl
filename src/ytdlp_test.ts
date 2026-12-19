@@ -1,7 +1,8 @@
-import { assertEquals, assertThrows } from '@std/assert';
+import { assert, assertEquals, assertMatch, assertNotEquals, assertThrows } from '@std/assert';
 import type { DownloadLimits } from './budget.ts';
 import type { MediaOptions, VideoInfo } from './types.ts';
 import {
+  byAddress,
   downloadArgs,
   parseDownloadOutput,
   parseProbeOutput,
@@ -28,6 +29,11 @@ const REFUSED_URLS: readonly string[] = [
   'ytsearch:cats',
   'C:\\Users\\someone\\video.mp4',
   'http://localhost:8787/video',
+  // With the catch-all on, yt-dlp fetches any address: none inside this network.
+  'http://192.168.1.1/',
+  'http://127.0.0.1:8080/video.mp4',
+  'http://2130706433/video.mp4',
+  'https://nas.local/video.mp4',
 ];
 
 /** A 26-minute video: what `downloadLimits(1541, LINK_BUDGET)` allows. */
@@ -116,8 +122,8 @@ Deno.test('selectionArgs: a video wants the best H.264 or H.265 that fits, a sou
   }
 });
 
-Deno.test('one video from a site yt-dlp knows, with the browser logins when configured', () => {
-  const site = ['--use-extractors', 'default,-generic', '--no-playlist', '--playlist-items', '1'];
+Deno.test('one video from whatever is at the link, with the browser logins when configured', () => {
+  const site = ['--no-playlist', '--playlist-items', '1'];
   const cases: ReadonlyArray<readonly [MediaOptions, string[]]> = [
     [{ codec: 'h265' }, site],
     [{ codec: 'h265', cookiesFromBrowser: '' }, site],
@@ -129,8 +135,10 @@ Deno.test('one video from a site yt-dlp knows, with the browser logins when conf
   ];
   for (const [options, expected] of cases) {
     for (const args of [probeArgs(URL_OK, options), downloadArgs(URL_OK, 'dir', options, GIF)]) {
-      const start = args.indexOf('--use-extractors');
+      const start = args.indexOf('--no-playlist');
       assertEquals(args.slice(start, start + expected.length), expected);
+      // No list of extractors: yt-dlp then uses them all, its catch-all included.
+      assert(!args.includes('--use-extractors'));
       assertEquals(args.includes('--cookies-from-browser'), expected.length > site.length);
     }
   }
@@ -299,4 +307,55 @@ Deno.test('parseDownloadOutput decodes the printed path', () => {
   assertThrows(() => parseDownloadOutput(URL_OK, ''), Error, 'Nothing was downloaded');
   assertThrows(() => parseDownloadOutput(URL_OK, 'null'), Error, 'did not say where');
   assertThrows(() => parseDownloadOutput(URL_OK, '""'), Error, 'did not say where');
+});
+
+Deno.test('byAddress: a video of a site yt-dlp knows keeps the name the site gave it', async () => {
+  for (
+    const extractor of ['youtube', 'twitter', 'Instagram', 'torrent', 'genericsite', 'html5video']
+  ) {
+    const info: VideoInfo = { url: URL_OK, extractor, id: 'jNQXAC9IVRw', title: 'Me at the zoo' };
+    assertEquals(await byAddress(info), info, extractor);
+  }
+});
+
+Deno.test('byAddress: what the catch-all found is named after its whole address', async () => {
+  const found = (url: string, extractor = 'generic', id = 'clip'): Promise<VideoInfo> =>
+    byAddress({ url, extractor, id, title: 'A clip', durationSeconds: 7 });
+
+  // Everything but the name is as it was, and the name says where it is from.
+  const one = await found('https://a.example.com/clip.mp4');
+  assertEquals({ ...one, id: '' }, {
+    url: 'https://a.example.com/clip.mp4',
+    extractor: 'generic',
+    id: '',
+    title: 'A clip',
+    durationSeconds: 7,
+  });
+  assertMatch(one.id, /^a\.example\.com-[0-9a-f]{16}$/);
+
+  // The same address is the same video, whichever part of the catch-all found it.
+  assertEquals(await found('https://a.example.com/clip.mp4'), one);
+  for (const extractor of ['html5', 'generic:quoted-html']) {
+    assertEquals(
+      await found('https://a.example.com/clip.mp4', extractor, 'clip-1'),
+      one,
+      extractor,
+    );
+  }
+
+  // yt-dlp calls all of these `clip` or `watch`. They are not one video.
+  const others = [
+    'https://b.example.com/clip.mp4',
+    'https://a.example.com/other/clip.mp4',
+    'https://a.example.com/clip.mp4?v=2',
+    'http://a.example.com/clip.mp4',
+    'https://a.example.com/watch?v=1',
+    'https://a.example.com/watch?v=2',
+  ];
+  const ids = [
+    one.id,
+    ...(await Promise.all(others.map((url) => found(url)))).map((info) => info.id),
+  ];
+  assertEquals(new Set(ids).size, ids.length);
+  assertNotEquals(ids[5], ids[6]);
 });
