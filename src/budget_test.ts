@@ -44,6 +44,24 @@ Deno.test('uploadBudget: aims a little under the limit, and nothing may pass the
   assertEquals(uploadBudget(100 * MIB).rule, 'takes no file over 104.9 MB here');
 });
 
+Deno.test('uploadBudget: however much Discord takes, an upload aims no higher than a link', () => {
+  const cases: ReadonlyArray<readonly [string, number, number]> = [
+    ['100 MiB', 100 * MIB, 102_760_448],
+    ['the last limit under it', 255_102_040, 249_999_999],
+    ['500 MiB', 500 * MIB, 250_000_000],
+    ['1 GiB, as Discord stated for one person asking', 1024 * MIB, 250_000_000],
+  ];
+  for (const [name, limit, aim] of cases) {
+    const budget = uploadBudget(limit);
+    assertEquals([budget.aimBytes, budget.maxBytes], [aim, limit], name);
+  }
+  // So a long video is sized exactly as it would be for a link.
+  assertEquals(
+    fitEncode(2 * HOUR, 128_000, uploadBudget(1024 * MIB)),
+    fitEncode(2 * HOUR, 128_000, LINK_BUDGET),
+  );
+});
+
 Deno.test('fitEncode: a longer video gets a smaller picture, then smaller sound', () => {
   const cases: ReadonlyArray<readonly [string, number, number, Fit]> = [
     ['10 minutes', 600, 128_000, {

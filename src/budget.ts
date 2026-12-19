@@ -39,9 +39,12 @@ const UPLOAD_MARGIN = 0.02;
  * Pure. What a video uploaded as a file has to fit, where `limitBytes` is the most Discord
  * takes in one file there. An upload over it is refused outright, so unlike a link there is
  * nothing between the size to aim for and the size that fails but that margin.
+ *
+ * It never aims higher than a link does. The limit goes by the person asking, and for some it
+ * is 1 GiB: room that would only be spent on a longer upload of a file held in memory.
  */
 export const uploadBudget = (limitBytes: number): Budget => ({
-  aimBytes: Math.floor(limitBytes * (1 - UPLOAD_MARGIN)),
+  aimBytes: Math.min(PROMPT_BYTES, Math.floor(limitBytes * (1 - UPLOAD_MARGIN))),
   maxBytes: limitBytes,
   rule: `takes no file over ${megabytes(limitBytes)} here`,
 });

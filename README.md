@@ -49,6 +49,7 @@ An upload has a much smaller limit than a link, and it is not the same everywher
 - It keeps the best H.264 or H.265 rendition of 360p or more that fits under the limit.
 - When none fits, it encodes to fit, with a smaller picture and then smaller sound as the video gets longer. Where Discord takes 10 MiB that is 720p up to about 1:45, 480p up to about 3:10, 360p up to about 6:15 and 240p up to about 9:45. A limit ten times as big allows ten times the length at each size.
 - Longer than that and it is refused before anything is downloaded, in a message that says how long a video fits. `as: link` has no such limit.
+- It never aims higher than it does for a link, 250 MB, however much Discord would take: for some people the limit is 1 GiB, and the rest of it would only be a longer upload.
 
 Measured with a 10 MiB limit: 3.5 minutes came out as 360p in 9.6 MB, 7.7 minutes as 240p in 8.2 MB, and a 2.5-minute video was kept as the site's own 480p (9.2 MB) without an encode.
 
