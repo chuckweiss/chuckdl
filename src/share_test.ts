@@ -1,8 +1,17 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { delay } from '@std/async';
-import { HARD_LIMIT_BYTES } from './budget.ts';
+import { LINK_BUDGET } from './budget.ts';
 import { createShare, gifKey, isOwn, videoKeys } from './share.ts';
-import type { Logger, Media, Store, StoredObject, Upload, VideoFile, VideoInfo } from './types.ts';
+import type {
+  Budget,
+  Logger,
+  Media,
+  Store,
+  StoredObject,
+  Upload,
+  VideoFile,
+  VideoInfo,
+} from './types.ts';
 
 const info: VideoInfo = {
   url: 'https://www.youtube.com/watch?v=abc',
@@ -267,26 +276,27 @@ Deno.test('share: video downloads into a temp dir and stores the video, the post
   ]);
 });
 
-Deno.test('share: nothing over the hard limit is stored', async () => {
-  const cases: ReadonlyArray<readonly [number, boolean]> = [
-    [HARD_LIMIT_BYTES, true],
-    [HARD_LIMIT_BYTES + 1, false],
-  ];
-  for (const [bytes, accepted] of cases) {
-    const { store, calls } = fakeStore();
-    const share = shareOf(fakeMedia(videoOf(bytes)).media, store);
-    if (accepted) {
-      assertEquals(await share.video(info.url), PUBLISHED);
-      assertEquals(calls.length, 5);
-    } else {
-      await assertRejects(
-        () => share.video(info.url),
-        Error,
-        'The video came out at 524.3 MB, and Discord plays nothing over 524.3 MB from a link.',
-      );
-      assertEquals(calls, [`has ${PAGE}`]);
-    }
-  }
+Deno.test('share: the video is asked for at the size Discord plays from a link', async () => {
+  const budgets: Budget[] = [];
+  const { media } = fakeMedia();
+  const sized: Media = {
+    ...media,
+    video: (asked, dir, budget) => {
+      budgets.push(budget);
+      return media.video(asked, dir, budget);
+    },
+  };
+  assertEquals(await shareOf(sized, fakeStore().store).video(info.url), PUBLISHED);
+  assertEquals(budgets, [LINK_BUDGET]);
+});
+
+Deno.test('share: a video that does not fit is not stored', async () => {
+  const tooBig = new Error('The video came out at 600.0 MB, and Discord plays nothing over it.');
+  const { store, calls } = fakeStore();
+  const share = shareOf(fakeMedia(() => Promise.reject(tooBig)).media, store);
+
+  await assertRejects(() => share.video(info.url), Error, tooBig.message);
+  assertEquals(calls, [`has ${PAGE}`]);
 });
 
 Deno.test('share: concurrent publishes share one download, and each gets its own title', async () => {

@@ -11,7 +11,7 @@ Written in Deno with discordeno.
 | Mode   | What you get                                                                                                                                                                                    |
 | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `link` | The video is stored in a Cloudflare R2 bucket and the bot replies with a link to a small page there, which Discord plays inline. Default once R2 is configured.                                 |
-| `file` | The video is uploaded to Discord as an attachment. Default while R2 is not configured.                                                                                                          |
+| `file` | The video is uploaded to Discord as an attachment, made small enough for the upload limit where the command was run. Default while R2 is not configured.                                        |
 | `gif`  | A silent, looping animation (animated AVIF). With R2 configured it is stored there and posted as a link, which Discord shows as the animation itself; without, it is uploaded as an attachment. |
 
 The bot is built to be fast, and the fastest encode is none. It downloads the best rendition the site has in H.264 or H.265 that Discord will show promptly (resolution first, then frame rate) and only repackages it as an mp4 that starts playing before it has finished loading. AAC and Opus audio are kept as they are too. Twelve minutes of 1080p from YouTube take about 12 seconds, nearly all of it the download.
@@ -41,6 +41,16 @@ Length does not matter to Discord, only size (a 4-hour, 122 MB file plays). So t
 - Past about 8 hours nothing fits in 500 MiB, and the bot says so instead of posting a link that cannot play. This is known from the length alone, before anything is downloaded.
 
 Nothing over 500 MiB is ever stored.
+
+### Sizes: what Discord takes as a file
+
+An upload has a much smaller limit than a link, and it is not the same everywhere: it goes by the server's boosts and the user's Nitro. Discord states it with every command, so the bot reads it there and sizes `as: file` to it in the same way, from the video's length:
+
+- It keeps the best H.264 or H.265 rendition of 360p or more that fits under the limit.
+- When none fits, it encodes to fit, with a smaller picture and then smaller sound as the video gets longer. Where Discord takes 10 MiB that is 720p up to about 1:45, 480p up to about 3:10, 360p up to about 6:15 and 240p up to about 9:45. A limit ten times as big allows ten times the length at each size.
+- Longer than that and it is refused before anything is downloaded, in a message that says how long a video fits. `as: link` has no such limit.
+
+Measured with a 10 MiB limit: 3.5 minutes came out as 360p in 9.6 MB, 7.7 minutes as 240p in 8.2 MB, and a 2.5-minute video was kept as the site's own 480p (9.2 MB) without an encode.
 
 ### GIFs: what Discord animates
 
@@ -196,7 +206,7 @@ Manual experiments in Discord:
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                    |
 | `src/avif.ts`    | What Discord animates, and the plan and ffmpeg arguments for an AVIF    |
-| `src/budget.ts`  | The sizes Discord plays, and what a video may spend to stay inside them |
+| `src/budget.ts`  | The sizes Discord plays and takes, and what a video may spend to fit    |
 | `src/ffmpeg.ts`  | ffprobe, encode planning, ffmpeg argument lists                         |
 | `src/media.ts`   | The download-then-encode pipeline                                       |
 | `src/memo.ts`    | Single-flight cache that de-duplicates concurrent work                  |

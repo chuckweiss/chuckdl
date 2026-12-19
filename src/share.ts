@@ -1,6 +1,6 @@
 /** Publishing to the store: download once, upload once, post the link. */
 
-import { HARD_LIMIT_BYTES } from './budget.ts';
+import { LINK_BUDGET } from './budget.ts';
 import { HOUR, megabytes, SECOND } from './format.ts';
 import { createLimiter } from './limit.ts';
 import { createMemo } from './memo.ts';
@@ -122,14 +122,7 @@ export const createShare = (deps: ShareDeps): Share => {
     if (await stored(isStored(keys))) return url;
 
     const bytes = await withTempDir(async (dir) => {
-      const video = await media.video(info, dir);
-      // The last line of defence: whatever the plan was, nothing Discord refuses is stored.
-      if (video.bytes > HARD_LIMIT_BYTES) {
-        throw new Error(
-          `The video came out at ${megabytes(video.bytes)}, and Discord plays nothing over ` +
-            `${megabytes(HARD_LIMIT_BYTES)} from a link.`,
-        );
-      }
+      const video = await media.video(info, dir, LINK_BUDGET);
       const poster = await media.poster(video, dir);
       const page = previewPage({
         title: info.title,

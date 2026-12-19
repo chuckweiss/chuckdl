@@ -1,8 +1,10 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { join } from '@std/path';
 import type { InteractionCallbackData } from 'discordeno';
+import { uploadBudget } from './budget.ts';
 import {
   answerDl,
+  ASSUMED_UPLOAD_LIMIT,
   type BotDeps,
   type CommandData,
   commandsFor,
@@ -17,8 +19,9 @@ import {
   startRetrying,
   tooLargeReply,
   truncate,
+  uploadLimitOf,
 } from './bot.ts';
-import type { Logger, Media, Share, VideoInfo } from './types.ts';
+import type { Budget, Logger, Media, Share, VideoInfo } from './types.ts';
 
 const dl = (url?: string, as?: string): CommandData => ({
   name: 'dl',
@@ -208,6 +211,7 @@ const fakeResponder = (
   recorded: Recorded,
   failEdit: (data: InteractionCallbackData) => Error | undefined = () => undefined,
 ): Responder => ({
+  uploadLimitBytes: ASSUMED_UPLOAD_LIMIT,
   defer: () => {
     recorded.calls.push('defer');
     return Promise.resolve();
@@ -308,6 +312,59 @@ Deno.test('answerDl: file mode attaches the downloaded file', async () => {
   const [file] = recorded.edits[0]?.files ?? [];
   assertEquals(file?.name, 'x-a.mp4');
   assertEquals(file?.blob.size, 5);
+});
+
+Deno.test('answerDl: a file is made to fit what Discord takes where it was asked for', async () => {
+  const boosted = 50 * 1024 * 1024;
+  for (const limit of [ASSUMED_UPLOAD_LIMIT, boosted]) {
+    const recorded = fresh();
+    const budgets: Budget[] = [];
+    const media: Media = {
+      ...fakeMedia(5),
+      video: (info, dir, budget) => {
+        budgets.push(budget);
+        return fakeMedia(5).video(info, dir, budget);
+      },
+    };
+    await answerDl(
+      deps(recorded, media, fakeShare),
+      { ...fakeResponder(recorded), uploadLimitBytes: limit },
+      dl('https://x.com/a', 'file'),
+    );
+    assertEquals(budgets, [uploadBudget(limit)]);
+    assertEquals(recorded.edits[0]?.files?.length, 1);
+  }
+});
+
+Deno.test('answerDl: a video too long for a file is refused in its own words', async () => {
+  const recorded = fresh();
+  const tooLong = 'This video is 15.0 minutes long. Discord takes no file over 10.5 MB here.';
+  const media: Media = { ...fakeMedia(5), video: () => Promise.reject(new Error(tooLong)) };
+  await answerDl(deps(recorded, media), fakeResponder(recorded), dl('https://x.com/a'));
+  assertEquals(recorded.calls, ['defer', 'edit']);
+  assertEquals(
+    recorded.edits[0]?.content,
+    `Failed to download https://x.com/a\n\`\`\`\n${tooLong}\n\`\`\``,
+  );
+});
+
+Deno.test('uploadLimitOf: what the payload states, or 10 MiB when it states nothing usable', () => {
+  assertEquals(ASSUMED_UPLOAD_LIMIT, 10_485_760);
+  const cases: ReadonlyArray<readonly [unknown, number]> = [
+    [{ id: '1', attachment_size_limit: 10_485_760 }, 10_485_760],
+    [{ attachment_size_limit: 524_288_000 }, 524_288_000],
+    [{ id: '1' }, ASSUMED_UPLOAD_LIMIT],
+    [{ attachment_size_limit: '524288000' }, ASSUMED_UPLOAD_LIMIT],
+    [{ attachment_size_limit: 0 }, ASSUMED_UPLOAD_LIMIT],
+    [{ attachment_size_limit: -1 }, ASSUMED_UPLOAD_LIMIT],
+    [{ attachment_size_limit: NaN }, ASSUMED_UPLOAD_LIMIT],
+    [null, ASSUMED_UPLOAD_LIMIT],
+    [undefined, ASSUMED_UPLOAD_LIMIT],
+    ['attachment_size_limit', ASSUMED_UPLOAD_LIMIT],
+  ];
+  for (const [payload, expected] of cases) {
+    assertEquals(uploadLimitOf(payload), expected, Deno.inspect(payload));
+  }
 });
 
 Deno.test('answerDl: a failure is reported once and logged once', async () => {

@@ -1,5 +1,6 @@
 import { assertEquals, assertThrows } from '@std/assert';
 import type { Codec } from './types.ts';
+import { LINK_BUDGET, uploadBudget } from './budget.ts';
 import {
   describePlan,
   encodeArgs,
@@ -410,7 +411,7 @@ Deno.test('planEncode keeps H.264 and H.265 as they are and encodes everything e
   ];
 
   for (const [name, probe, codec, expected] of cases) {
-    assertEquals(planEncode(probe, codec).video, expected, name);
+    assertEquals(planEncode(probe, codec, LINK_BUDGET).video, expected, name);
   }
 });
 
@@ -429,33 +430,40 @@ Deno.test('planEncode encodes a download too big for Discord to show promptly, s
     scale: { width: 1280, height: 720 },
   };
 
-  assertEquals(planEncode(sized(250_000_000, 500), 'h265').video, { kind: 'copy', codec: 'h264' });
+  assertEquals(planEncode(sized(250_000_000, 500), 'h265', LINK_BUDGET).video, {
+    kind: 'copy',
+    codec: 'h264',
+  });
   // Short enough that the codec's own ceiling is the smaller one.
-  assertEquals(planEncode(sized(250_000_001, 500), 'h265').video, encoded);
-  assertEquals(planEncode(sized(2_000_000_000, 500, { codec: 'hevc' }), 'h265').video, encoded);
+  assertEquals(planEncode(sized(250_000_001, 500), 'h265', LINK_BUDGET).video, encoded);
+  assertEquals(
+    planEncode(sized(2_000_000_000, 500, { codec: 'hevc' }), 'h265', LINK_BUDGET).video,
+    encoded,
+  );
   // Already 720p: there is nothing to scale, only a bitrate to bring down.
   assertEquals(
-    planEncode(sized(600_000_000, 500, { width: 1280, height: 720 }), 'h264').video,
+    planEncode(sized(600_000_000, 500, { width: 1280, height: 720 }), 'h264', LINK_BUDGET).video,
     { kind: 'encode', codec: 'h264', cq: 32, maxBitrate: 2_500_000 },
   );
   // The audio is kept all the same.
-  assertEquals(planEncode(sized(2_000_000_000, 500), 'h265').audio, { kind: 'copy' });
+  assertEquals(planEncode(sized(2_000_000_000, 500), 'h265', LINK_BUDGET).audio, { kind: 'copy' });
 
   // 26 minutes: 250 MB less the margins is 1225 kbit/s, of which the sound keeps its 128.
-  assertEquals(planEncode(sized(612_000_000, 1541), 'h265'), {
+  assertEquals(planEncode(sized(612_000_000, 1541), 'h265', LINK_BUDGET), {
     videoStream: 0,
     video: { ...encoded, maxBitrate: 1_096_965 },
     audio: { kind: 'copy' },
   });
   // Two hours: a smaller picture, and sound small enough to leave it something.
-  assertEquals(planEncode(sized(3_000_000_000, 7200), 'h265'), {
+  assertEquals(planEncode(sized(3_000_000_000, 7200), 'h265', LINK_BUDGET), {
     videoStream: 0,
     video: { ...encoded, maxBitrate: 207_888, scale: { width: 640, height: 360 } },
     audio: { kind: 'encode', bitrate: 48_000 },
   });
   // Sound of unknown bitrate is counted at what stereo on the web tops out at.
   assertEquals(
-    planEncode({ ...sized(612_000_000, 1541), audio: { codec: 'opus' } }, 'h265').video,
+    planEncode({ ...sized(612_000_000, 1541), audio: { codec: 'opus' } }, 'h265', LINK_BUDGET)
+      .video,
     { ...encoded, maxBitrate: 1_064_965 },
   );
   // A codec that has to be encoded is sized the same way, however small the download.
@@ -463,6 +471,7 @@ Deno.test('planEncode encodes a download too big for Discord to show promptly, s
     planEncode(
       sized(90_000_000, 7200, { codec: 'vp9', width: 640, height: 360, bitrate: 90_000 }),
       'h265',
+      LINK_BUDGET,
     ),
     {
       videoStream: 0,
@@ -472,9 +481,53 @@ Deno.test('planEncode encodes a download too big for Discord to show promptly, s
   );
 });
 
+Deno.test('planEncode sizes a video for an upload by the limit it is given', () => {
+  const upload = uploadBudget(10 * 1024 * 1024);
+  const sized = (bytes: number, seconds: number): MediaProbe => ({
+    ...source({ width: 1920, height: 1080, bitrate: 4_000_000 }),
+    durationSeconds: seconds,
+    bytes,
+  });
+  const copy: EncodePlan['video'] = { kind: 'copy', codec: 'h264' };
+
+  // No bigger than the budget aims for: kept, as it would be for a link.
+  assertEquals(planEncode(sized(10_276_044, 60), 'h265', upload).video, copy);
+  // A byte more and it is encoded to fit. A minute has room for 720p and its own sound.
+  assertEquals(planEncode(sized(10_276_045, 60), 'h265', upload), {
+    videoStream: 0,
+    video: {
+      kind: 'encode',
+      codec: 'h265',
+      cq: 32,
+      maxBitrate: 1_165_632,
+      scale: { width: 1280, height: 720 },
+    },
+    audio: { kind: 'copy' },
+  });
+  // Three and a half minutes that a link keeps whole: a smaller picture, and smaller sound.
+  assertEquals(planEncode(sized(87_800_000, 213), 'h265', LINK_BUDGET).video, copy);
+  assertEquals(planEncode(sized(87_800_000, 213), 'h265', upload), {
+    videoStream: 0,
+    video: {
+      kind: 'encode',
+      codec: 'h265',
+      cq: 32,
+      maxBitrate: 310_656,
+      scale: { width: 640, height: 360 },
+    },
+    audio: { kind: 'encode', bitrate: 48_000 },
+  });
+  // A quarter of an hour fits in 10 MiB at no size.
+  assertThrows(
+    () => planEncode(sized(300_000_000, 900), 'h265', upload),
+    Error,
+    'This video is 15.0 minutes long. Discord takes no file over 10.5 MB here',
+  );
+});
+
 Deno.test('planEncode refuses a video too long to fit at any size', () => {
   const long: MediaProbe = { ...source({ codec: 'vp9' }), durationSeconds: 10 * 3600 };
-  assertThrows(() => planEncode(long, 'h265'), Error, 'This video is 10.0 hours long');
+  assertThrows(() => planEncode(long, 'h265', LINK_BUDGET), Error, 'This video is 10.0 hours long');
 });
 
 Deno.test('posterArgs: one frame a little way in, scaled down to 1280 wide at most', () => {
@@ -504,7 +557,7 @@ Deno.test('planEncode keeps AAC and Opus and encodes every other audio codec', (
   ];
 
   for (const [name, audio, expected] of cases) {
-    assertEquals(planEncode(source({}, audio), 'h265').audio, expected, name);
+    assertEquals(planEncode(source({}, audio), 'h265', LINK_BUDGET).audio, expected, name);
   }
 });
 
@@ -533,7 +586,7 @@ Deno.test('planEncode and encodeArgs agree on which stream is the video', () => 
     ],
     format: { duration: '10', size: '1000', bit_rate: '800' },
   });
-  const made = planEncode(probe, 'h265');
+  const made = planEncode(probe, 'h265', LINK_BUDGET);
 
   assertEquals(made.videoStream, 2);
   // Planned for the 1080p stream, so that is the one that must be scaled and encoded.
@@ -545,7 +598,7 @@ Deno.test('planEncode and encodeArgs agree on which stream is the video', () => 
 Deno.test('planEncode refuses a download without video', () => {
   const audioOnly: MediaProbe = { durationSeconds: 5, bytes: 1000, audio: { codec: 'aac' } };
 
-  assertThrows(() => planEncode(audioOnly, 'h265'), Error, 'no video stream');
+  assertThrows(() => planEncode(audioOnly, 'h265', LINK_BUDGET), Error, 'no video stream');
 });
 
 Deno.test('encodeArgs: copying both streams is a quiet remux to a faststart mp4', () => {
@@ -630,9 +683,9 @@ Deno.test('encodeArgs: encoding h264 without scaling or audio', () => {
 
 Deno.test('encodeArgs never encodes to AV1 or Opus', () => {
   const plans: readonly EncodePlan[] = [
-    planEncode(source({ codec: 'av1' }, { codec: 'opus' }), 'h265'),
-    planEncode(source({ codec: 'av1' }, { codec: 'vorbis' }), 'h264'),
-    planEncode(source({ codec: 'hevc' }), 'h265'),
+    planEncode(source({ codec: 'av1' }, { codec: 'opus' }), 'h265', LINK_BUDGET),
+    planEncode(source({ codec: 'av1' }, { codec: 'vorbis' }), 'h264', LINK_BUDGET),
+    planEncode(source({ codec: 'hevc' }), 'h265', LINK_BUDGET),
   ];
 
   for (const each of plans) {

@@ -30,7 +30,7 @@ const REFUSED_URLS: readonly string[] = [
   'http://localhost:8787/video',
 ];
 
-/** A 26-minute video: what `downloadLimits(1541)` allows. */
+/** A 26-minute video: what `downloadLimits(1541, LINK_BUDGET)` allows. */
 const LIMITS: DownloadLimits = {
   video: { bytes: 214_180_000, bitrate: 1_111_901 },
   total: { bytes: 245_000_000, bitrate: 1_271_901 },

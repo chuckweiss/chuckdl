@@ -1,7 +1,7 @@
 /** ffprobe and ffmpeg: what a file is, what to do with it, and the arguments that do it. */
 
-import type { Codec } from './types.ts';
-import { ASSUMED_AUDIO_BITRATE, type Fit, fitEncode, PROMPT_BYTES } from './budget.ts';
+import type { Budget, Codec } from './types.ts';
+import { ASSUMED_AUDIO_BITRATE, type Fit, fitEncode } from './budget.ts';
 import { MINUTE } from './format.ts';
 import { isRecord, positive, text } from './narrow.ts';
 import { run } from './process.ts';
@@ -310,7 +310,7 @@ const encodeVideo = (
     kind: 'encode',
     codec,
     cq,
-    // The fit has the last word: it is what keeps a long video inside what Discord plays.
+    // The fit has the last word: it is what keeps a long video inside its budget.
     maxBitrate: Math.min(wanted, fit.videoBitrate),
     ...(resized ? { scale: size } : {}),
   };
@@ -331,26 +331,27 @@ const audioBitrate = (plan: AudioPlan, audio: MediaProbe['audio']): number => {
 };
 
 /**
- * Pure. Decides what one ffmpeg pass has to do to the download `probe` describes.
+ * Pure. Decides what one ffmpeg pass has to do to the download `probe` describes so that
+ * the result fits `budget`.
  *
  * The aim is to not encode at all. Video that is already H.264 or H.265 in 8-bit 4:2:0 is
- * kept as it is when the download is small enough for Discord to show promptly, and so is
- * AAC or Opus audio. Anything else is encoded to `codec`, sized by its length so that the
- * result fits: 720p at most, and less for a video too long for 720p to look like anything.
+ * kept as it is when the download is no bigger than the budget aims for, and so is AAC or
+ * Opus audio. Anything else is encoded to `codec`, sized by its length so that the result
+ * fits: 720p at most, and less for a video too long for 720p to look like anything.
  * Throws when the video is too long to fit at any size.
  */
-export const planEncode = (probe: MediaProbe, codec: Codec): EncodePlan => {
+export const planEncode = (probe: MediaProbe, codec: Codec, budget: Budget): EncodePlan => {
   if (!probe.video) throw new Error('The download has no video stream');
   const videoStream = probe.video.index;
   const audio = planAudio(probe.audio);
 
   const kept = keptCodec(probe.video);
-  if (kept !== undefined && probe.bytes <= PROMPT_BYTES) {
+  if (kept !== undefined && probe.bytes <= budget.aimBytes) {
     return { videoStream, video: { kind: 'copy', codec: kept }, audio };
   }
 
   const wanted = audioBitrate(audio, probe.audio);
-  const fit = fitEncode(probe.durationSeconds, wanted);
+  const fit = fitEncode(probe.durationSeconds, wanted, budget);
   return {
     videoStream,
     video: encodeVideo(probe.video, codec, fit),

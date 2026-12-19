@@ -1,18 +1,47 @@
 import { assertEquals, assertThrows } from '@std/assert';
 import {
+  checkFits,
   type DownloadLimits,
   downloadLimits,
   type Fit,
   fitEncode,
   HARD_LIMIT_BYTES,
+  LINK_BUDGET,
   PROMPT_BYTES,
+  uploadBudget,
 } from './budget.ts';
+import type { Budget } from './types.ts';
 
 const HOUR = 3600;
+const MIB = 1024 * 1024;
 
-Deno.test('the two sizes are the ones measured in Discord', () => {
+/** A file where Discord takes 10 MiB. */
+const UPLOAD = uploadBudget(10 * MIB);
+
+/** Each budget, with the longest video it has room for, in seconds. */
+const BUDGETS: ReadonlyArray<readonly [string, Budget, number]> = [
+  ['a link', LINK_BUDGET, 8 * HOUR],
+  ['a 10 MiB upload', UPLOAD, 585],
+  ['a 100 MiB upload', uploadBudget(100 * MIB), 5859],
+];
+
+Deno.test('a link has the two sizes measured in Discord', () => {
   assertEquals(PROMPT_BYTES, 250_000_000);
   assertEquals(HARD_LIMIT_BYTES, 524_288_000);
+  assertEquals(LINK_BUDGET, {
+    aimBytes: 250_000_000,
+    maxBytes: 524_288_000,
+    rule: 'plays nothing over 524.3 MB from a link',
+  });
+});
+
+Deno.test('uploadBudget: aims a little under the limit, and nothing may pass the limit itself', () => {
+  assertEquals(UPLOAD, {
+    aimBytes: 10_276_044,
+    maxBytes: 10_485_760,
+    rule: 'takes no file over 10.5 MB here',
+  });
+  assertEquals(uploadBudget(100 * MIB).rule, 'takes no file over 104.9 MB here');
 });
 
 Deno.test('fitEncode: a longer video gets a smaller picture, then smaller sound', () => {
@@ -55,76 +84,141 @@ Deno.test('fitEncode: a longer video gets a smaller picture, then smaller sound'
     }],
   ];
   for (const [name, seconds, audio, expected] of cases) {
-    assertEquals(fitEncode(seconds, audio), expected, name);
+    assertEquals(fitEncode(seconds, audio, LINK_BUDGET), expected, name);
   }
 });
 
+Deno.test('fitEncode: an upload is sized the same way, by the limit it has to fit', () => {
+  const cases: ReadonlyArray<readonly [string, number, number, Fit]> = [
+    ['30 seconds', 30, 128_000, { shortSide: 720, videoBitrate: 2_467_264, audioBitrate: 128_000 }],
+    ['1 minute', 60, 128_000, { shortSide: 720, videoBitrate: 1_165_632, audioBitrate: 128_000 }],
+    ['1 minute, silent', 60, 0, { shortSide: 720, videoBitrate: 1_293_632, audioBitrate: 0 }],
+    ['3.5 minutes', 213, 128_000, { shortSide: 360, videoBitrate: 310_656, audioBitrate: 48_000 }],
+    ['7.7 minutes', 464, 128_000, { shortSide: 240, videoBitrate: 112_314, audioBitrate: 48_000 }],
+    // Past what the aim leaves room for, inside the limit itself: the smallest settings.
+    ['9.7 minutes', 580, 128_000, { shortSide: 240, videoBitrate: 80_000, audioBitrate: 48_000 }],
+  ];
+  for (const [name, seconds, audio, expected] of cases) {
+    assertEquals(fitEncode(seconds, audio, UPLOAD), expected, name);
+  }
+  // Ten times the room is ten times the length at each size.
+  assertEquals(fitEncode(600, 128_000, uploadBudget(100 * MIB)).shortSide, 720);
+});
+
 Deno.test('fitEncode: the picture never grows as the video gets longer', () => {
-  for (const audio of [0, 64_000, 128_000, 384_000]) {
-    let last = fitEncode(60, audio);
-    for (let seconds = 61; seconds <= 8 * HOUR; seconds += 13) {
-      const fit = fitEncode(seconds, audio);
-      assertEquals(fit.shortSide <= last.shortSide, true, `${seconds} s with ${audio} of sound`);
-      assertEquals(fit.audioBitrate <= last.audioBitrate, true, `${seconds} s: sound`);
-      last = fit;
+  for (const [name, budget, longest] of BUDGETS) {
+    for (const audio of [0, 64_000, 128_000, 384_000]) {
+      let last = fitEncode(5, audio, budget);
+      for (let seconds = 6; seconds <= longest; seconds += 13) {
+        const fit = fitEncode(seconds, audio, budget);
+        const what = `${name}: ${seconds} s with ${audio} of sound`;
+        assertEquals(fit.shortSide <= last.shortSide, true, what);
+        assertEquals(fit.audioBitrate <= last.audioBitrate, true, `${what}: sound`);
+        last = fit;
+      }
     }
   }
 });
 
 Deno.test('fitEncode: what it allows always fits, with room for the encoder and the container', () => {
   const container = 8_000;
-  for (let seconds = 60; seconds <= 8 * HOUR; seconds += 97) {
-    for (const audio of [0, 64_000, 128_000, 384_000]) {
-      const { videoBitrate, audioBitrate } = fitEncode(seconds, audio);
-      const bytes = (videoBitrate + audioBitrate + container) * seconds / 8;
-      const smallest = videoBitrate + audioBitrate === 128_000;
-      const limit = smallest ? HARD_LIMIT_BYTES : PROMPT_BYTES;
-      assertEquals(bytes <= limit * 0.95, true, `${seconds} s with ${audio} of sound`);
+  for (const [name, budget, longest] of BUDGETS) {
+    for (let seconds = 5; seconds <= longest; seconds += 7) {
+      for (const audio of [0, 64_000, 128_000, 384_000]) {
+        const { videoBitrate, audioBitrate } = fitEncode(seconds, audio, budget);
+        const bytes = (videoBitrate + audioBitrate + container) * seconds / 8;
+        const smallest = videoBitrate + audioBitrate === 128_000;
+        const limit = smallest ? budget.maxBytes : budget.aimBytes;
+        const what = `${name}: ${seconds} s with ${audio} of sound`;
+        assertEquals(bytes <= limit * 0.95, true, what);
+      }
     }
   }
 });
 
-Deno.test('fitEncode: a video too long for the hard limit is refused in words a person can act on', () => {
+Deno.test('fitEncode: a video too long to fit is refused in words a person can act on', () => {
   for (const audio of [128_000, 0]) {
     assertThrows(
-      () => fitEncode(9 * HOUR, audio),
+      () => fitEncode(9 * HOUR, audio, LINK_BUDGET),
       Error,
       'This video is 9.0 hours long. Discord plays nothing over 524.3 MB from a link, which at ' +
         'the smallest size worth watching is about 8.1 hours. A shorter video, or a part of this ' +
         'one, will work.',
     );
+    assertThrows(
+      () => fitEncode(586, audio, UPLOAD),
+      Error,
+      'This video is 9.8 minutes long. Discord takes no file over 10.5 MB here, which at ' +
+        'the smallest size worth watching is about 9.8 minutes. A shorter video, or a part of ' +
+        'this one, will work.',
+    );
   }
+  assertThrows(() => fitEncode(HOUR, 128_000, UPLOAD), Error, 'This video is 1.0 hours long.');
+});
+
+Deno.test('checkFits: nothing past the limit gets through, and the refusal says whose limit it is', () => {
+  checkFits(HARD_LIMIT_BYTES, LINK_BUDGET);
+  assertThrows(
+    () => checkFits(HARD_LIMIT_BYTES + 1, LINK_BUDGET),
+    Error,
+    'The video came out at 524.3 MB, and Discord plays nothing over 524.3 MB from a link.',
+  );
+
+  // Between what an upload aims for and its limit is still inside it.
+  checkFits(UPLOAD.aimBytes + 1, UPLOAD);
+  checkFits(10 * MIB, UPLOAD);
+  assertThrows(
+    () => checkFits(11_000_000, UPLOAD),
+    Error,
+    'The video came out at 11.0 MB, and Discord takes no file over 10.5 MB here.',
+  );
 });
 
 Deno.test('downloadLimits: what may be kept, by size and by the bitrate that reaches it', () => {
-  const cases: ReadonlyArray<readonly [string, number | undefined, DownloadLimits]> = [
-    ['unknown length', undefined, {
+  const cases: ReadonlyArray<readonly [string, number | undefined, Budget, DownloadLimits]> = [
+    ['unknown length', undefined, LINK_BUDGET, {
       video: { bytes: 245_000_000 },
       total: { bytes: 245_000_000 },
       shortSide: 720,
     }],
-    ['26 minutes', 1541, {
+    ['26 minutes', 1541, LINK_BUDGET, {
       video: { bytes: 214_180_000, bitrate: 1_111_901 },
       total: { bytes: 245_000_000, bitrate: 1_271_901 },
       shortSide: 720,
     }],
-    ['2 hours', 2 * HOUR, {
+    ['2 hours', 2 * HOUR, LINK_BUDGET, {
       video: { bytes: 101_000_000, bitrate: 112_222 },
       total: { bytes: 245_000_000, bitrate: 272_222 },
       shortSide: 360,
     }],
     // The sound alone would fill the budget: no separate video stream can be kept.
-    ['5.5 hours', 20_000, {
+    ['5.5 hours', 20_000, LINK_BUDGET, {
       video: { bytes: 0, bitrate: 0 },
       total: { bytes: 245_000_000, bitrate: 98_000 },
       shortSide: 240,
     }],
+    // An upload: the same sums from a smaller number.
+    ['3.5 minutes as a file', 213, UPLOAD, {
+      video: { bytes: 5_810_523, bitrate: 218_235 },
+      total: { bytes: 10_070_523, bitrate: 378_235 },
+      shortSide: 360,
+    }],
+    ['unknown length as a file', undefined, UPLOAD, {
+      video: { bytes: 10_070_523 },
+      total: { bytes: 10_070_523 },
+      shortSide: 720,
+    }],
   ];
-  for (const [name, seconds, expected] of cases) {
-    assertEquals(downloadLimits(seconds), expected, name);
+  for (const [name, seconds, budget, expected] of cases) {
+    assertEquals(downloadLimits(seconds, budget), expected, name);
   }
 });
 
 Deno.test('downloadLimits: a video too long to post fails before it is downloaded', () => {
-  assertThrows(() => downloadLimits(11 * HOUR), Error, 'This video is 11.0 hours long');
+  assertThrows(
+    () => downloadLimits(11 * HOUR, LINK_BUDGET),
+    Error,
+    'This video is 11.0 hours long',
+  );
+  assertThrows(() => downloadLimits(11 * 60, UPLOAD), Error, 'This video is 11.0 minutes long');
 });

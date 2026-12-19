@@ -3,7 +3,7 @@
 import { basename, extname, join } from '@std/path';
 import type { Logger, Media, MediaOptions } from './types.ts';
 import { avifArgs, avifSource, checkAvifLength, describeAvifPlan, planAvif } from './avif.ts';
-import { downloadLimits } from './budget.ts';
+import { checkFits, downloadLimits } from './budget.ts';
 import {
   describePlan,
   encodeArgs,
@@ -72,13 +72,16 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
   return {
     probe: (url) => probe(url, options),
 
-    video: (info, dir) =>
+    video: (info, dir, budget) =>
       limit(async () => {
         // Worked out before the download: a video too long to post fails here, having cost nothing.
-        const limits = downloadLimits(info.durationSeconds);
+        const limits = downloadLimits(info.durationSeconds, budget);
         const source = await fetchSource(info.url, dir, { kind: 'video', limits });
-        const plan = planEncode(source.probe, options.codec);
-        log.info(`plan for ${basename(source.path)}: ${describePlan(plan)}`);
+        const plan = planEncode(source.probe, options.codec, budget);
+        log.info(
+          `plan for ${basename(source.path)} within ${megabytes(budget.aimBytes)}: ` +
+            describePlan(plan),
+        );
         // Even a plan that copies both streams goes through ffmpeg: the remux is cheap
         // and it is what guarantees faststart, the hvc1 tag and a container with nothing extra in it.
         const output = outputPath(dir, source.path, 'mp4');
@@ -87,6 +90,7 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
           encodeArgs(source.path, output, plan),
         );
         if (!video) throw new Error('The finished file has no video stream');
+        checkFits(bytes, budget);
         return { path: output, bytes, durationSeconds, width: video.width, height: video.height };
       }),
 

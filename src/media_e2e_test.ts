@@ -9,6 +9,7 @@
 import { assert, assertEquals, assertLess, assertLessOrEqual } from '@std/assert';
 import { basename, dirname, extname } from '@std/path';
 import type { Logger, VideoFile } from './types.ts';
+import { LINK_BUDGET, uploadBudget } from './budget.ts';
 import { probeFile } from './ffmpeg.ts';
 import { createMedia } from './media.ts';
 import { run, withTempDir } from './process.ts';
@@ -143,7 +144,7 @@ for (const codec of ['h265', 'h264'] as const) {
         const cwdBefore = await strays(Deno.cwd());
 
         const media = createMedia({ codec }, log);
-        const file = await media.video(await media.probe(url), dir);
+        const file = await media.video(await media.probe(url), dir, LINK_BUDGET);
 
         await assertVideo(file, dir);
         assertEquals(await strays(Deno.cwd()), cwdBefore);
@@ -165,6 +166,30 @@ for (const codec of ['h265', 'h264'] as const) {
       }),
   });
 }
+
+Deno.test({
+  name: 'e2e: a video made for an upload comes in under the limit it was given',
+  ignore,
+  fn: () =>
+    withTempDir(async (dir) => {
+      const { log, lines } = recorder();
+
+      const media = createMedia({ codec: 'h265' }, log);
+      const info = await media.probe(url);
+      assert(info.durationSeconds, 'the probe should know the length');
+      // 170 kbit/s for the whole file: too little for any rendition to be kept, and enough
+      // for the smallest picture, so this is the tightest encode there is.
+      const limit = Math.ceil(170_000 * info.durationSeconds / 8);
+      const file = await media.video(info, dir, uploadBudget(limit));
+
+      await assertVideo(file, dir);
+      assertLessOrEqual(file.bytes, limit);
+      assertLessOrEqual(Math.min(file.width, file.height), 240);
+      assertEquals((await probeFile(file.path)).video?.codec, 'hevc');
+      // One line each for the download, the plan and the result.
+      assertEquals(lines.length, 3, lines.join('\n'));
+    }),
+});
 
 Deno.test({
   name: 'e2e: gif becomes a silent animated AVIF within what Discord animates',

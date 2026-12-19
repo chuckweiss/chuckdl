@@ -22,6 +22,19 @@ export type VideoInfo = Readonly<{
   durationSeconds?: number;
 }>;
 
+/**
+ * The room a finished video has, which depends on where it is going: a link Discord plays
+ * from, or an upload. Sizes are in bytes.
+ */
+export type Budget = Readonly<{
+  /** What the video is made to come in under. */
+  aimBytes: number;
+  /** What it may never pass: a bigger file cannot be posted at all. */
+  maxBytes: number;
+  /** What Discord does past `maxBytes`, finishing "Discord ...", for a video that cannot fit. */
+  rule: string;
+}>;
+
 /** A finished file on local disk. */
 export type MediaFile = Readonly<{
   path: string;
@@ -54,10 +67,11 @@ export type Media = Readonly<{
   /** Metadata only. Downloads nothing. */
   probe: (url: string) => Promise<VideoInfo>;
   /**
-   * Downloads the video into `dir` as a faststart mp4 of H.264 or H.265 that Discord will
-   * play: the site's own rendition when one is small enough, otherwise an encode sized to fit.
+   * Downloads the video into `dir` as a faststart mp4 of H.264 or H.265 that fits `budget`:
+   * the site's own rendition when one is small enough, otherwise an encode sized to fit.
+   * Throws for a video too long to fit at any size.
    */
-  video: (info: VideoInfo, dir: string) => Promise<VideoFile>;
+  video: (info: VideoInfo, dir: string, budget: Budget) => Promise<VideoFile>;
   /** One frame of `video` as a JPEG in `dir`, for a link preview. */
   poster: (video: VideoFile, dir: string) => Promise<MediaFile>;
   /**

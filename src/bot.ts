@@ -20,8 +20,9 @@ import {
   InteractionTypes,
   MessageFlags,
 } from 'discordeno';
+import { uploadBudget } from './budget.ts';
 import { MINUTE, SECOND, seconds, userMessage } from './format.ts';
-import { isRecord, parseHttpUrl } from './narrow.ts';
+import { isRecord, parseHttpUrl, positive } from './narrow.ts';
 import { withTempDir } from './process.ts';
 import type { Logger, Media, Share } from './types.ts';
 
@@ -53,6 +54,8 @@ export type CommandData = Readonly<{
  * run against a fake.
  */
 export type Responder = Readonly<{
+  /** The most Discord takes as one file in a reply to this interaction, in bytes. */
+  uploadLimitBytes: number;
   /** Acknowledges with a public "thinking…" message, to be replaced by `edit`. */
   defer: () => Promise<unknown>;
   edit: (data: InteractionCallbackData) => Promise<unknown>;
@@ -70,6 +73,21 @@ const MODE_LABELS: Readonly<Record<Mode, string>> = {
   file: 'Upload the video file',
   gif: 'Silent looping GIF',
 };
+
+/**
+ * What a file may weigh when an interaction does not say, which Discord's documentation
+ * says it always does: 10 MiB.
+ */
+export const ASSUMED_UPLOAD_LIMIT = 10 * 1024 * 1024;
+
+/**
+ * Pure. The most Discord takes as one file in a reply to `interaction`, in bytes, read from
+ * the payload as Discord sent it. It goes by the server's boosts and the user's Nitro, so
+ * each interaction states its own.
+ */
+export const uploadLimitOf = (interaction: unknown): number =>
+  (isRecord(interaction) ? positive(interaction.attachment_size_limit) : undefined) ??
+    ASSUMED_UPLOAD_LIMIT;
 
 /** Replies never ping anyone, whatever a video title says. */
 const NO_MENTIONS = { parse: [] };
@@ -245,6 +263,7 @@ const textMessage = (content: string, suppressEmbeds = false): InteractionCallba
 const fulfil = async (
   { url, mode }: DlRequest,
   { media, share }: Pick<BotDeps, 'media' | 'share'>,
+  uploadLimitBytes: number,
 ): Promise<InteractionCallbackData> => {
   // `parseRequest` lets `link` through only when sharing is set up.
   if (mode === 'link' && share !== undefined) {
@@ -257,7 +276,10 @@ const fulfil = async (
 
   return await withTempDir(async (dir) => {
     const info = await media.probe(url);
-    const file = await (mode === 'gif' ? media.gif(info, dir) : media.video(info, dir));
+    const file = await (mode === 'gif'
+      ? media.gif(info, dir)
+      // Made to fit what Discord takes here, or the upload would be refused for its size.
+      : media.video(info, dir, uploadBudget(uploadLimitBytes)));
     // Read into memory here, because the directory is gone by the time the reply is sent.
     const blob = new Blob([await Deno.readFile(file.path)]);
     return { files: [{ name: basename(file.path), blob }], allowedMentions: NO_MENTIONS };
@@ -310,7 +332,7 @@ export const answerDl = async (
   const elapsed = (): string => seconds((performance.now() - started) / SECOND);
   try {
     await responder.defer();
-    await send(responder, await fulfil(parsed.request, deps));
+    await send(responder, await fulfil(parsed.request, deps, responder.uploadLimitBytes));
     log.info(`/dl ${mode} ${url}: ok in ${elapsed()}`);
   } catch (error) {
     log.error(`/dl ${mode} ${url}: failed after ${elapsed()}`, error);
@@ -383,11 +405,20 @@ export const createDiscordBot = (deps: BotDeps): DiscordBot => {
     }
   };
 
+  // discordeno 21 does not know `attachment_size_limit`, so it is read from the payload each
+  // interaction is made from, and kept beside the interaction until its handler asks.
+  const uploadLimits = new WeakMap<object, number>();
+  bot.transformers.customizers.interaction = (_bot, payload, interaction) => {
+    uploadLimits.set(interaction, uploadLimitOf(payload.interaction));
+    return interaction;
+  };
+
   bot.events.interactionCreate = async (interaction) => {
     const { data } = interaction;
     if (interaction.type !== InteractionTypes.ApplicationCommand) return;
     if (data?.name !== COMMAND_NAME) return;
     await answerDl(deps, {
+      uploadLimitBytes: uploadLimits.get(interaction) ?? ASSUMED_UPLOAD_LIMIT,
       defer: () => interaction.defer(),
       edit: (reply) => interaction.edit(reply),
       respondPrivately: (reply) => interaction.respond(reply, { isPrivate: true }),

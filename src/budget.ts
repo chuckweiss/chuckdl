@@ -1,9 +1,11 @@
 /**
- * Sizing: what Discord will play from a link, and what a video may spend to stay inside it.
- * Pure arithmetic. There is no quality setting; this is the one built-in behaviour.
+ * Sizing: how big a video may be where it is going, a link Discord plays from or an upload,
+ * and what it may spend to stay inside that. Pure arithmetic. There is no quality setting;
+ * this is the one built-in behaviour.
  */
 
 import { megabytes } from './format.ts';
+import type { Budget } from './types.ts';
 
 /**
  * The size up to which Discord shows a player promptly. Discord does not play a link itself:
@@ -19,6 +21,30 @@ export const PROMPT_BYTES = 250_000_000;
  * 122 MB file plays). Nothing bigger is ever stored.
  */
 export const HARD_LIMIT_BYTES = 500 * 1024 * 1024;
+
+/** What a video posted as a link has to fit: the two sizes above. */
+export const LINK_BUDGET: Budget = {
+  aimBytes: PROMPT_BYTES,
+  maxBytes: HARD_LIMIT_BYTES,
+  rule: `plays nothing over ${megabytes(HARD_LIMIT_BYTES)} from a link`,
+};
+
+/**
+ * The part of an upload limit left unspent. A download that is kept is weighed before it is
+ * repackaged, and the mp4 that comes out is not the same size to the byte. Chosen, not measured.
+ */
+const UPLOAD_MARGIN = 0.02;
+
+/**
+ * Pure. What a video uploaded as a file has to fit, where `limitBytes` is the most Discord
+ * takes in one file there. An upload over it is refused outright, so unlike a link there is
+ * nothing between the size to aim for and the size that fails but that margin.
+ */
+export const uploadBudget = (limitBytes: number): Budget => ({
+  aimBytes: Math.floor(limitBytes * (1 - UPLOAD_MARGIN)),
+  maxBytes: limitBytes,
+  rule: `takes no file over ${megabytes(limitBytes)} here`,
+});
 
 /**
  * The part of a budget an encode leaves unspent. NVENC landed up to 2.3% over its ceiling
@@ -60,7 +86,7 @@ const LADDER: ReadonlyArray<Readonly<{ shortSide: number; floor: number }>> = [
   { shortSide: 240, floor: 128_000 },
 ];
 
-/** What an encode may spend so that its result plays. Bitrates are in bits per second. */
+/** What an encode may spend so that its result fits. Bitrates are in bits per second. */
 export type Fit = Readonly<{
   /** Cap on the smaller dimension. */
   shortSide: number;
@@ -99,47 +125,59 @@ const split = (shortSide: number, total: number, audio: number): Fit => {
   return { shortSide, videoBitrate: Math.floor(total - audioBitrate), audioBitrate };
 };
 
-const hours = (seconds: number): string => `${(seconds / 3600).toFixed(1)} hours`;
+/** A length in the unit people say it in: minutes under an hour, hours from there. */
+const howLong = (seconds: number): string =>
+  seconds < 3600 ? `${(seconds / 60).toFixed(1)} minutes` : `${(seconds / 3600).toFixed(1)} hours`;
 
 /**
- * Pure. What an encode of `seconds` of video may spend, where `audio` is the bitrate its
- * sound would take if left alone (zero without sound).
+ * Pure. What an encode of `seconds` of video may spend to fit `budget`, where `audio` is the
+ * bitrate its sound would take if left alone (zero without sound).
  *
- * It aims for a file Discord shows promptly. A longer video gets a smaller picture rather
+ * It aims for the size the budget aims for. A longer video gets a smaller picture rather
  * than a starved 720p, then smaller sound. One too long even for the smallest of both is
- * made that small anyway, as long as it stays under the hard limit: it plays, after a wait.
- * Past that there is nothing to post, so it throws.
+ * made that small anyway, as long as it stays under the budget's limit: from a link it plays,
+ * after a wait. Past that there is nothing to post, so it throws.
  */
-export const fitEncode = (seconds: number, audio: number): Fit => {
-  const total = bitrateFor(PROMPT_BYTES * (1 - ENCODE_HEADROOM), seconds) - CONTAINER_BITRATE;
+export const fitEncode = (seconds: number, audio: number, budget: Budget): Fit => {
+  const total = bitrateFor(budget.aimBytes * (1 - ENCODE_HEADROOM), seconds) - CONTAINER_BITRATE;
   const rung = LADDER.find(({ floor }) => total >= floor);
   if (rung) return split(rung.shortSide, total, audio);
 
   const smallest = LADDER.at(-1) ?? { shortSide: 240, floor: 128_000 };
-  const longest = HARD_LIMIT_BYTES * (1 - ENCODE_HEADROOM) * 8 /
+  const longest = budget.maxBytes * (1 - ENCODE_HEADROOM) * 8 /
     (smallest.floor + CONTAINER_BITRATE);
   if (seconds <= longest) return split(smallest.shortSide, smallest.floor, audio);
   throw new Error(
-    `This video is ${hours(seconds)} long. Discord plays nothing over ` +
-      `${megabytes(HARD_LIMIT_BYTES)} from a link, which at the smallest size worth watching ` +
-      `is about ${hours(longest)}. A shorter video, or a part of this one, will work.`,
+    `This video is ${howLong(seconds)} long. Discord ${budget.rule}, which at the smallest ` +
+      `size worth watching is about ${howLong(longest)}. A shorter video, or a part of this ` +
+      `one, will work.`,
   );
 };
 
 /**
- * Pure. What a download of `seconds` of video may weigh and still be kept as it is, and the
- * resolution to fetch when it will be encoded anyway. Throws like `fitEncode` when the video
- * is too long to post at all, which is then known before anything is downloaded.
+ * Pure. Throws when a finished video of `bytes` is over what `budget` allows. The last line
+ * of defence: whatever the plan was, nothing Discord refuses is posted.
  */
-export const downloadLimits = (seconds: number | undefined): DownloadLimits => {
+export const checkFits = (bytes: number, budget: Budget): void => {
+  if (bytes <= budget.maxBytes) return;
+  throw new Error(`The video came out at ${megabytes(bytes)}, and Discord ${budget.rule}.`);
+};
+
+/**
+ * Pure. What a download of `seconds` of video may weigh and still be kept as it is within
+ * `budget`, and the resolution to fetch when it will be encoded anyway. Throws like
+ * `fitEncode` when the video is too long to post at all, which is then known before anything
+ * is downloaded.
+ */
+export const downloadLimits = (seconds: number | undefined, budget: Budget): DownloadLimits => {
   const length = seconds ?? 0;
-  const totalBytes = Math.floor(PROMPT_BYTES * (1 - DOWNLOAD_HEADROOM));
+  const totalBytes = Math.floor(budget.aimBytes * (1 - DOWNLOAD_HEADROOM));
   const audioBytes = Math.ceil(ASSUMED_AUDIO_BITRATE * length / 8);
   const limit = (bytes: number): SizeLimit =>
     length > 0 ? { bytes, bitrate: Math.floor(bitrateFor(bytes, length)) } : { bytes };
   return {
     video: limit(Math.max(0, totalBytes - audioBytes)),
     total: limit(totalBytes),
-    shortSide: fitEncode(length, ASSUMED_AUDIO_BITRATE).shortSide,
+    shortSide: fitEncode(length, ASSUMED_AUDIO_BITRATE, budget).shortSide,
   };
 };
