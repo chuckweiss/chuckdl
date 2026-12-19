@@ -21,10 +21,11 @@ import {
   MessageFlags,
 } from 'discordeno';
 import { uploadBudget } from './budget.ts';
-import { MINUTE, SECOND, seconds, userMessage } from './format.ts';
+import { MINUTE, SECOND, seconds, span, userMessage } from './format.ts';
 import { isRecord, parseHttpUrl, positive } from './narrow.ts';
 import { withTempDir } from './process.ts';
 import { atSpeed, MAX_SPEED, MIN_SPEED, NORMAL_SPEED, parseSpeed } from './speed.ts';
+import { isTorrentLink, parseMagnetLink, shortLink } from './torrent.ts';
 import type { Logger, Media, Share } from './types.ts';
 
 export type BotDeps = Readonly<{ token: string; media: Media; share?: Share; log: Logger }>;
@@ -37,8 +38,11 @@ export type DiscordBot = Readonly<{
 /** How the result is delivered. */
 export type Mode = 'link' | 'file' | 'gif';
 
-/** A validated `/dl` invocation. `speed` is how fast the result plays: 1 is as it was made. */
-export type DlRequest = Readonly<{ url: string; mode: Mode; speed: number }>;
+/**
+ * A validated `/dl` invocation. `url` is a web link or a magnet link. `speed` is how fast the
+ * result plays: 1 is as it was made. `file` says which video of a torrent that holds several.
+ */
+export type DlRequest = Readonly<{ url: string; mode: Mode; speed: number; file?: string }>;
 
 export type ParseResult =
   | Readonly<{ ok: true; request: DlRequest }>
@@ -119,7 +123,7 @@ export const commandsFor = (canShare: boolean): CreateSlashApplicationCommand[] 
   options: [
     {
       name: 'url',
-      description: 'Link to the video',
+      description: 'Link to the video, or a magnet link',
       type: ApplicationCommandOptionTypes.String,
       required: true,
     },
@@ -140,6 +144,12 @@ export const commandsFor = (canShare: boolean): CreateSlashApplicationCommand[] 
       minValue: MIN_SPEED,
       maxValue: MAX_SPEED,
     },
+    {
+      name: 'file',
+      description: 'Which video of a torrent with several: its number, or part of its name',
+      type: ApplicationCommandOptionTypes.String,
+      required: false,
+    },
   ],
 }];
 
@@ -149,9 +159,12 @@ export const parseRequest = (data: CommandData, canShare: boolean): ParseResult 
     data.options?.find((candidate) => candidate.name === name)?.value;
 
   const given = option('url');
-  const url = typeof given === 'string' ? parseHttpUrl(given) : undefined;
+  const url = typeof given === 'string' ? parseHttpUrl(given) ?? parseMagnetLink(given) : undefined;
   if (url === undefined) {
-    return { ok: false, message: 'That is not a web link. Give a URL starting with https://' };
+    return {
+      ok: false,
+      message: 'That is not a link. Give a URL starting with https://, or a magnet link.',
+    };
   }
 
   const mode = option('as') ?? defaultMode(canShare);
@@ -175,7 +188,17 @@ export const parseRequest = (data: CommandData, canShare: boolean): ParseResult 
     };
   }
 
-  return { ok: true, request: { url, mode, speed } };
+  const named = option('file');
+  const file = typeof named === 'string' && named.trim() !== '' ? named.trim() : undefined;
+  if (file !== undefined && !isTorrentLink(url)) {
+    // Said now, because anywhere else it would be ignored without a word.
+    return {
+      ok: false,
+      message: 'The file option picks a video out of a torrent, and that link is not one.',
+    };
+  }
+
+  return { ok: true, request: { url, mode, speed, ...(file === undefined ? {} : { file }) } };
 };
 
 /** `text` cut to at most `max` UTF-16 units, marked with an ellipsis, never splitting a surrogate pair. */
@@ -259,7 +282,7 @@ export const isTooLarge = (error: unknown): boolean => {
 
 /** `Failed to download <url>` and the error's own message in a code block, within Discord's length limit. */
 export const failureReply = (url: string, error: unknown): string => {
-  const header = truncate(`Failed to download ${url}`, MESSAGE_LIMIT / 2);
+  const header = truncate(`Failed to download ${shortLink(url)}`, MESSAGE_LIMIT / 2);
   const open = '\n```\n';
   const close = '\n```';
   // A literal fence inside the message would end the code block early.
@@ -281,28 +304,30 @@ const textMessage = (content: string, suppressEmbeds = false): InteractionCallba
 
 /** Does the work for one request and resolves to the message that replaces "thinking…". */
 const fulfil = async (
-  { url, mode, speed }: DlRequest,
+  { url, mode, speed, file }: DlRequest,
   { media, share }: Pick<BotDeps, 'media' | 'share'>,
   uploadLimitBytes: number,
 ): Promise<InteractionCallbackData> => {
   // `parseRequest` lets `link` through only when sharing is set up.
   if (mode === 'link' && share !== undefined) {
-    const published = await share.video(url, speed);
+    const published = await share.video(url, speed, file);
     return textMessage(linkReply(published.title, published.url));
   }
   // The link alone: Discord shows the animation in its place, and hides a link that is the
   // whole message.
-  if (mode === 'gif' && share !== undefined) return textMessage((await share.gif(url, speed)).url);
+  if (mode === 'gif' && share !== undefined) {
+    return textMessage((await share.gif(url, speed, file)).url);
+  }
 
   return await withTempDir(async (dir) => {
-    const info = await media.probe(url);
-    const file = await (mode === 'gif'
+    const info = await media.probe(url, file);
+    const made = await (mode === 'gif'
       ? media.gif(info, dir, speed)
       // Made to fit what Discord takes here, or the upload would be refused for its size.
       : media.video(info, dir, uploadBudget(uploadLimitBytes), speed));
     // Read into memory here, because the directory is gone by the time the reply is sent.
-    const blob = new Blob([await Deno.readFile(file.path)]);
-    return { files: [{ name: basename(file.path), blob }], allowedMentions: NO_MENTIONS };
+    const blob = new Blob([await Deno.readFile(made.path)]);
+    return { files: [{ name: basename(made.path), blob }], allowedMentions: NO_MENTIONS };
   });
 };
 
@@ -329,6 +354,30 @@ const send = async (responder: Responder, data: InteractionCallbackData): Promis
 };
 
 /**
+ * How long a command can be answered for. Discord takes the answer to a command for 15
+ * minutes and refuses it after, and a minute of that is kept back to say so while it still can
+ * be said. A big torrent is what takes this long: it comes down whole before it is made small.
+ */
+export const ANSWER_WINDOW = 14 * MINUTE;
+
+/**
+ * What replaces "thinking…" when the work will outlast the time Discord gives an answer.
+ * A link is stored once made and a second command for it joins the first, so asking again
+ * gets it. A file is made for one reply and lost with it.
+ */
+export const lateReply = ({ url, mode }: DlRequest, canShare: boolean): string => {
+  const late = `${
+    shortLink(url)
+  } is taking longer than the 15 minutes Discord allows for an answer`;
+  if (!canShare) return `${late}, so the file cannot be posted.`;
+  return mode === 'file'
+    ? `${late}, so the file cannot be posted. Something this big needs ` +
+      `\`as: ${MODE_LABELS.link}\`: a link is kept once it is made.`
+    : `${late}, so it cannot be posted here. It is still being made: run the same command ` +
+      'again in a few minutes, and it answers as soon as it is ready.';
+};
+
+/**
  * Answers one `/dl`. Never rejects: discordeno does not await event handlers, so nobody
  * would be there to catch it.
  */
@@ -336,6 +385,7 @@ export const answerDl = async (
   deps: Pick<BotDeps, 'media' | 'share' | 'log'>,
   responder: Responder,
   data: CommandData,
+  windowMs: number = ANSWER_WINDOW,
 ): Promise<void> => {
   const { log } = deps;
   const canShare = deps.share !== undefined;
@@ -347,20 +397,41 @@ export const answerDl = async (
     return;
   }
 
-  const { url, mode, speed } = parsed.request;
-  const asked = `/dl ${mode}${atSpeed(speed)} ${url}`;
+  const { url, mode, speed, file } = parsed.request;
+  const asked = `/dl ${mode}${atSpeed(speed)} ${shortLink(url)}` +
+    (file === undefined ? '' : ` file "${file}"`);
   const started = performance.now();
   const elapsed = (): string => seconds((performance.now() - started) / SECOND);
+
+  // Set once the window has passed. Nothing is sent after that: Discord would refuse it.
+  let late = false;
+  const window = setTimeout(() => {
+    late = true;
+    log.warn(`${asked}: not done after ${span(windowMs)}, which is too late to answer`);
+    responder.edit(textMessage(lateReply(parsed.request, canShare), true))
+      .catch((error) => log.error(`Could not say that /dl ${shortLink(url)} is late`, error));
+  }, windowMs);
+
   try {
     await responder.defer();
-    await send(responder, await fulfil(parsed.request, deps, responder.uploadLimitBytes));
+    const reply = await fulfil(parsed.request, deps, responder.uploadLimitBytes);
+    // Stopped before the upload, or the two would both be editing the one message.
+    clearTimeout(window);
+    if (late) {
+      log.info(`${asked}: done in ${elapsed()}, too late to post`);
+      return;
+    }
+    await send(responder, reply);
     log.info(`${asked}: ok in ${elapsed()}`);
   } catch (error) {
     log.error(`${asked}: failed after ${elapsed()}`, error);
+    if (late) return;
     const content = isTooLarge(error) ? tooLargeReply(canShare) : failureReply(url, error);
     // Embeds suppressed: the reply quotes the URL, and a preview of it would only be noise.
     await responder.edit(textMessage(content, true))
-      .catch((error) => log.error(`Could not report the failure of /dl ${url}`, error));
+      .catch((error) => log.error(`Could not report the failure of /dl ${shortLink(url)}`, error));
+  } finally {
+    clearTimeout(window);
   }
 };
 

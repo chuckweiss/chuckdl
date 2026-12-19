@@ -9,16 +9,19 @@
 /** Video codecs a produced video can be in. Which Discord clients play h265 inline is still being tested. */
 export type Codec = 'h264' | 'h265';
 
-/** What `yt-dlp -j` says about a video, narrowed to the fields we use. */
+/**
+ * What is known about a video before it is downloaded: what `yt-dlp -j` says about it,
+ * narrowed to the fields we use, or what a torrent's list of files does.
+ */
 export type VideoInfo = Readonly<{
   /** The URL that was probed, exactly as it was given to us. */
   url: string;
-  /** yt-dlp's extractor name, e.g. `youtube`. */
+  /** yt-dlp's extractor name, e.g. `youtube`. `torrent` for a video out of one. */
   extractor: string;
   /** The extractor's own id for the video. */
   id: string;
   title: string;
-  /** Absent when the site does not say. Sizes are worked out from it. */
+  /** Absent when the site does not say, as a torrent never does. Sizes are worked out from it. */
   durationSeconds?: number;
 }>;
 
@@ -62,10 +65,26 @@ export type MediaOptions = Readonly<{
   cookiesFromBrowser?: string;
 }>;
 
-/** The download and encode pipeline: yt-dlp and ffmpeg behind a few functions. */
+/** Torrents behind two functions: aria2c, and the reading of what a torrent holds. */
+export type Torrents = Readonly<{
+  /**
+   * The video to take out of the torrent at `url`, a magnet link or a link to a `.torrent`
+   * file, having fetched its list of files and nothing else. `file` says which video when it
+   * holds several, by its number in that list or by part of its name. Throws with the list
+   * when there are several and none is the obvious one.
+   */
+  probe: (url: string, file?: string) => Promise<VideoInfo>;
+  /** Downloads the video `probe` described into `dir` and resolves to where it is. */
+  download: (info: VideoInfo, dir: string) => Promise<string>;
+}>;
+
+/** The download and encode pipeline: yt-dlp, aria2c and ffmpeg behind a few functions. */
 export type Media = Readonly<{
-  /** Metadata only. Downloads nothing. */
-  probe: (url: string) => Promise<VideoInfo>;
+  /**
+   * Metadata only. Downloads nothing. `file` picks one video out of a torrent that holds
+   * several, and means nothing anywhere else.
+   */
+  probe: (url: string, file?: string) => Promise<VideoInfo>;
   /**
    * Downloads the video into `dir` as a faststart mp4 of H.264 or H.265 that fits `budget`:
    * the site's own rendition when one is small enough, otherwise an encode sized to fit.
@@ -122,14 +141,15 @@ export type Share = Readonly<{
   /**
    * Makes sure the video at `url` playing at `speed`, its poster and its page are in the store.
    * The link is the page: Discord plays the video from it, and a browser shows it with a
-   * download link. Each speed is stored as a video of its own.
+   * download link. Each speed is stored as a video of its own. `file` picks one video out of
+   * a torrent, as for `Media.probe`.
    */
-  video: (url: string, speed: number) => Promise<Published>;
+  video: (url: string, speed: number, file?: string) => Promise<Published>;
   /**
    * Makes sure the animation of the video at `url` playing at `speed` is in the store. The
    * link is the AVIF itself.
    */
-  gif: (url: string, speed: number) => Promise<Published>;
+  gif: (url: string, speed: number, file?: string) => Promise<Published>;
 }>;
 
 export type Logger = Readonly<{

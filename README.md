@@ -1,11 +1,11 @@
 # chuckdl
 
-A Discord bot that downloads videos with yt-dlp and posts them in a form Discord plays inline.
+A Discord bot that downloads videos with yt-dlp, or out of a torrent with aria2c, and posts them in a form Discord plays inline.
 It runs on a Windows PC with an NVIDIA GPU, which it uses for the encoding it cannot avoid.
 Written in Deno with discordeno.
 
 ```
-/dl url:<video url> [as: link | file | gif] [speed: 0.25 to 4]
+/dl url:<video url or magnet link> [as: link | file | gif] [speed: 0.25 to 4] [file: <which video of a torrent>]
 ```
 
 | Mode   | What you get                                                                                                                                                                                    |
@@ -76,16 +76,31 @@ Five seconds of 1080p60 stay as they are. Forty seconds of it become 920x518 at 
 
 Measured on a 3:33 music video: `speed: 2` took 16 seconds, two of them the encode, and came out as 1:46 of 720p in 19 MB. `speed: 0.5` took 20 seconds and came out as 7:06 in 30 MB.
 
+### Torrents
+
+`url` also takes a magnet link, or a web link to a `.torrent` file. The bot fetches the torrent's list of files, takes one video out of it with aria2c, and from there treats it like any other download: kept as it is when it is H.264 or H.265 and fits, encoded to fit otherwise, in all three modes and at any speed.
+
+- **Which video.** A torrent with one video needs nothing said. Neither does a film beside its sample and extras: a video that every other is under half the size of is taken. A season is refused with a numbered list of its videos, and `file:` then picks one, by that number or by part of its name (`file: 3`, `file: S01E03`). Each video of a torrent is published as its own link.
+- **Size.** A torrent has one rendition, so the whole file comes down before any of it is made smaller, and nothing says how long it plays until then. A two-hour film ends up at 360p like any other two-hour video. A video over 20 GB is refused before anything is fetched.
+- **Time.** Discord takes the answer to a command for 15 minutes. When a torrent needs longer, the reply says so after 14, and the work carries on: run the same command again and it answers as soon as the link is ready. A file cannot be sent late, so something that big needs `as: link`.
+- **Finding it.** The bot asks four open trackers first, then the link's own, and the DHT throughout. Old links name trackers that are long dead, and aria2c asks one at a time, waiting 17 seconds on each that does not answer. A torrent marked private is only ever asked about at its own tracker.
+- **Sharing.** aria2c stops the moment the video is whole: it does not stay to seed. While it downloads it uploads to other peers, as the protocol has it, at 1 MB/s at most. Like any torrent client it shows the PC's address to everyone else on the torrent.
+- **Not done.** Subtitles are dropped, and so is every audio track but the first. A torrent of the newer kind only (BitTorrent v2, no v1 hash) cannot be fetched.
+
+A torrent's own file names never reach the disk: the download is saved under a name made of its hash, and everything else aria2c writes stays in a temp directory that is removed afterwards.
+
+Measured on the Blender Foundation's open films: Sintel (129 MB, 15 minutes of H.264) took 22 seconds from a magnet link whose own trackers were dead, kept as it was. Big Buck Bunny (276 MB of 1080p) took 31 seconds, 14 of them the encode to 720p, and came out at 93 MB.
+
 ## Quick start (upload only)
 
-1. Install the tools: `deno task setup`. It installs yt-dlp and ffmpeg with winget. Open a new terminal afterwards so they are on `PATH`. Deno itself must already be installed.
+1. Install the tools: `deno task setup`. It installs yt-dlp, ffmpeg and aria2 with winget. Open a new terminal afterwards so they are on `PATH`. Deno itself must already be installed.
 2. Create the bot in the [Discord Developer Portal](https://discord.com/developers/applications): **New Application**, then on the **Bot** page reset and copy the token. No privileged gateway intents are needed; leave them off.
 3. Create `.env` from the template and set `DISCORD_TOKEN`:
    ```powershell
    copy .env.example .env
    ```
 4. Start it: `deno task start`. The bot registers `/dl` on startup.
-5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket and, with `BROWSER_PROFILE` set, downloads made with your browser's logins. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
+5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket, torrents downloaded from your address and, with `BROWSER_PROFILE` set, downloads made with your browser's logins. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
 6. Install the app. On the **Installation** page, enable **Guild Install** (scopes `applications.commands` and `bot`) and, if you want `/dl` everywhere, **User Install** (scope `applications.commands`). Open the install link it shows.
 
 Never run a second copy (`deno task dev`, a worktree) with the same token while the live bot is up. Both would answer the same commands.
@@ -157,6 +172,7 @@ The bot replies with `[title](https://v.example.com/video/youtube-dQw4w9WgXcQ)`.
 - The page is stored last and is the one the bot looks for before downloading, then the video. A video already in the bucket is not downloaded again; an upload that stopped halfway, or a page whose video the lifecycle rule has already removed, is done again from the start.
 - The names say nothing about the codec, so changing `VIDEO_CODEC` does not remake videos that are already stored. They are replaced once the lifecycle rule has removed them.
 - A video at another speed is three objects of its own, one folder down: `video/2x/youtube-dQw4w9WgXcQ` and the same with `.mp4` and `.jpg`. A GIF is `gif/2x/youtube-dQw4w9WgXcQ.avif`.
+- A video out of a torrent is named after the torrent's hash and the file's number in it: `video/torrent-08ada5a7a6183aae1e09d831df6748d566095a10-6`.
 
 ## Run at startup on Windows
 
@@ -177,7 +193,7 @@ What the bot does so it can be left alone:
 
 - If Discord cannot be reached at startup (the PC often boots before its network is up), it keeps trying for about half an hour. After that, or at once when Discord refuses the token, it exits with code 1.
 - Anything that stops it is written to the log first: a bad configuration, a failed start, an uncaught exception. The log is `chuckdl.log` in the repo folder unless `LOG_FILE` says otherwise; once it passes about 5 MB it is moved to `chuckdl.log.1`, replacing the one before.
-- Every external step has a deadline, so a stuck download cannot hold a video forever: 2 minutes for a yt-dlp probe, 30 for a download, 30 for an encode, 15 for each upload to R2.
+- Every external step has a deadline, so a stuck download cannot hold a video forever: 2 minutes for a yt-dlp probe or a torrent's list of files, 30 for a download, 30 for an encode, 15 for each upload to R2. A torrent that receives nothing for 3 minutes is given up on.
 - Two downloads run at a time; the rest wait their turn.
 - At startup it removes `chuckdl_*` temp directories left by an earlier run that was killed mid-download.
 
@@ -188,6 +204,7 @@ What the bot does so it can be left alone:
 | `deno task check`                                        | Format, lint, type-check                                                       |
 | `deno task test`                                         | Unit tests. Offline, no GPU.                                                   |
 | `E2E_URL=<video url> deno test -A src/media_e2e_test.ts` | The real pipeline: yt-dlp download, ffmpeg/NVENC encode, output codec and size |
+| `E2E_TORRENT=1 deno test -A src/torrent_e2e_test.ts`     | The real aria2c against a tracker and a seeder the test starts on this machine |
 
 In PowerShell, set the variable first:
 
@@ -221,6 +238,8 @@ Manual experiments in Discord:
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
 | `src/speed.ts`   | What a playback speed may be, and how it is written                     |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                    |
+| `src/bencode.ts` | Reading bencode, which a torrent file is written in                     |
+| `src/torrent.ts` | Magnet links and torrent files, which video to take, aria2c             |
 | `src/avif.ts`    | What Discord animates, and the plan and ffmpeg arguments for an AVIF    |
 | `src/budget.ts`  | The sizes Discord plays and takes, and what a video may spend to fit    |
 | `src/ffmpeg.ts`  | ffprobe, encode planning, ffmpeg argument lists                         |

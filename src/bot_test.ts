@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
+import { delay } from '@std/async';
 import { join } from '@std/path';
 import { ApplicationCommandOptionTypes, type InteractionCallbackData } from 'discordeno';
 import { uploadBudget } from './budget.ts';
@@ -11,6 +12,7 @@ import {
   failureReply,
   isTooLarge,
   isTransient,
+  lateReply,
   linkReply,
   linkText,
   MESSAGE_LIMIT,
@@ -23,14 +25,25 @@ import {
 } from './bot.ts';
 import type { Budget, Logger, Media, Share, VideoInfo } from './types.ts';
 
-const dl = (url?: string, as?: string, speed?: string | number | boolean): CommandData => ({
+const dl = (
+  url?: string,
+  as?: string,
+  speed?: string | number | boolean,
+  file?: string,
+): CommandData => ({
   name: 'dl',
   options: [
     ...(url === undefined ? [] : [{ name: 'url', value: url }]),
     ...(as === undefined ? [] : [{ name: 'as', value: as }]),
     ...(speed === undefined ? [] : [{ name: 'speed', value: speed }]),
+    ...(file === undefined ? [] : [{ name: 'file', value: file }]),
   ],
 });
+
+/** Sintel, the Blender Foundation's open film. */
+const HASH = '08ada5a7a6183aae1e09d831df6748d566095a10';
+const MAGNET = `magnet:?xt=urn:btih:${HASH}`;
+const TRACKED = `${MAGNET}&tr=udp%3A%2F%2Ftracker.example.com%3A1337%2Fannounce`;
 
 Deno.test('commandsFor: one global /dl, everywhere, with link only when sharing', () => {
   const choices = (canShare: boolean) => {
@@ -49,6 +62,12 @@ Deno.test('commandsFor: one global /dl, everywhere, with link only when sharing'
   assertEquals(url?.required, true);
   assert((command?.description.length ?? 0) <= 100);
   for (const option of command?.options ?? []) assert(option.description.length <= 100);
+
+  // What picks one video out of a torrent: free text, and only ever optional.
+  const file = command?.options?.find((option) => option.name === 'file');
+  assertEquals(file?.type, ApplicationCommandOptionTypes.String);
+  assertEquals(file?.required, false);
+  assertStringIncludes(url?.description ?? '', 'magnet link');
 
   // A number Discord itself keeps in range, offered whether or not there is a store.
   for (const canShare of [true, false]) {
@@ -95,17 +114,43 @@ Deno.test('parseRequest', async (t) => {
       ok: true,
       request: { url: 'https://x.com/a', mode: 'file', speed: 1.33 },
     }],
+    // A magnet link in one spelling: the hash in lower-case hex, its trackers, nothing else.
+    ['a magnet link', dl(`  MAGNET:?dn=Sintel&xt=urn:btih:${HASH.toUpperCase()}`), true, {
+      ok: true,
+      request: { url: MAGNET, mode: 'link', speed: 1 },
+    }],
+    ['a magnet link with a tracker, as a gif', dl(`${TRACKED}&dn=Sintel`, 'gif', 2), true, {
+      ok: true,
+      request: { url: TRACKED, mode: 'gif', speed: 2 },
+    }],
+    ['one video of a torrent, by name', dl(MAGNET, undefined, undefined, ' S01E03 '), true, {
+      ok: true,
+      request: { url: MAGNET, mode: 'link', speed: 1, file: 'S01E03' },
+    }],
+    [
+      'one video of a torrent file, by number',
+      dl('https://x.com/a.torrent', 'file', 1, '2'),
+      true,
+      {
+        ok: true,
+        request: { url: 'https://x.com/a.torrent', mode: 'file', speed: 1, file: '2' },
+      },
+    ],
+    ['a blank file is no file', dl('https://x.com/a', 'link', 1, '   '), true, {
+      ok: true,
+      request: { url: 'https://x.com/a', mode: 'link', speed: 1 },
+    }],
   ];
   for (const [name, data, canShare, expected] of cases) {
     await t.step(name, () => assertEquals(parseRequest(data, canShare), expected));
   }
 
   const rejected: readonly [string, CommandData, boolean, string][] = [
-    ['no url', dl(), true, 'not a web link'],
-    ['not a url', dl('cat videos'), true, 'not a web link'],
-    ['other scheme', dl('ftp://x.com/a'), true, 'not a web link'],
-    ['javascript', dl('javascript:alert(1)'), true, 'not a web link'],
-    ['a machine on this network', dl('http://localhost:8787/a'), true, 'not a web link'],
+    ['no url', dl(), true, 'That is not a link'],
+    ['not a url', dl('cat videos'), true, 'That is not a link'],
+    ['other scheme', dl('ftp://x.com/a'), true, 'That is not a link'],
+    ['javascript', dl('javascript:alert(1)'), true, 'That is not a link'],
+    ['a machine on this network', dl('http://localhost:8787/a'), true, 'That is not a link'],
     ['link without sharing', dl('https://x.com/a', 'link'), false, 'Link sharing is not set up'],
     ['unknown mode', dl('https://x.com/a', 'mp3'), true, 'Unknown option'],
     // Discord checks the range itself, but a client with an old definition of the command may not.
@@ -113,6 +158,13 @@ Deno.test('parseRequest', async (t) => {
     ['too slow', dl('https://x.com/a', 'gif', 0.1), true, 'a number from 0.25 to 4'],
     ['stopped', dl('https://x.com/a', 'file', 0), true, 'a number from 0.25 to 4'],
     ['a speed in words', dl('https://x.com/a', 'link', 'fast'), true, 'a number from 0.25 to 4'],
+    ['a magnet link with no torrent in it', dl('magnet:?dn=Sintel'), true, 'That is not a link'],
+    [
+      'a file where there is no torrent',
+      dl('https://x.com/a', 'link', 1, '2'),
+      true,
+      'out of a torrent',
+    ],
   ];
   for (const [name, data, canShare, expected] of rejected) {
     await t.step(name, () => {
@@ -426,7 +478,7 @@ Deno.test('answerDl: a bad url is answered privately without downloading', async
   };
   await answerDl(deps(recorded, media), fakeResponder(recorded), dl('not a url'));
   assertEquals(recorded.calls.length, 1);
-  assertStringIncludes(recorded.calls[0] ?? '', 'private: That is not a web link');
+  assertStringIncludes(recorded.calls[0] ?? '', 'private: That is not a link');
 });
 
 Deno.test('answerDl: an upload Discord refuses for size is not retried', async () => {
@@ -589,4 +641,156 @@ Deno.test('answerDl: the log says what speed was asked for, and nothing of the u
     '/dl gif https://x.com/a',
     '/dl gif at 2x https://x.com/a',
   ]);
+});
+
+Deno.test('answerDl: what picks a video out of a torrent reaches whatever fetches it', async () => {
+  type Asked = readonly [what: string, url: string, file: string | undefined];
+  const cases: ReadonlyArray<readonly [string, CommandData, boolean, Asked]> = [
+    ['a link', dl(TRACKED, 'link', 1, 'e03'), true, ['share.video', TRACKED, 'e03']],
+    ['a link, nothing picked', dl(MAGNET), true, ['share.video', MAGNET, undefined]],
+    ['a gif link', dl(MAGNET, 'gif', 1, '2'), true, ['share.gif', MAGNET, '2']],
+    ['a file', dl(MAGNET, 'file', 1, '2'), true, ['media.probe', MAGNET, '2']],
+    ['an attached gif', dl(MAGNET, 'gif', 1, 'e03'), false, ['media.probe', MAGNET, 'e03']],
+  ];
+
+  for (const [name, data, canShare, expected] of cases) {
+    const recorded = fresh();
+    const asked: Asked[] = [];
+    const media: Media = {
+      ...fakeMedia(5),
+      probe: (url, file) => {
+        asked.push(['media.probe', url, file]);
+        return Promise.resolve({ ...INFO, url });
+      },
+      gif: async (info, dir) => {
+        const path = join(dir, `${info.extractor}-${info.id}.avif`);
+        await Deno.writeFile(path, new Uint8Array(3));
+        return { path, bytes: 3 };
+      },
+    };
+    const share: Share = {
+      video: (url, speed, file) => {
+        asked.push(['share.video', url, file]);
+        return fakeShare.video(url, speed, file);
+      },
+      gif: (url, speed, file) => {
+        asked.push(['share.gif', url, file]);
+        return fakeShare.gif(url, speed, file);
+      },
+    };
+
+    await answerDl(
+      deps(recorded, media, canShare ? share : undefined),
+      fakeResponder(recorded),
+      data,
+    );
+    assertEquals(asked, [expected], name);
+    assertEquals(recorded.calls, ['defer', 'edit'], name);
+    assertEquals(recorded.errors, [], name);
+  }
+});
+
+Deno.test('answerDl: a file picked where there is no torrent is answered privately without downloading', async () => {
+  const recorded = fresh();
+  const media: Media = { ...fakeMedia(1), probe: () => Promise.reject(new Error('not asked')) };
+  await answerDl(
+    deps(recorded, media, fakeShare),
+    fakeResponder(recorded),
+    dl('https://x.com/a', 'link', 1, '2'),
+  );
+  assertEquals(recorded.calls, [
+    'private: The file option picks a video out of a torrent, and that link is not one.',
+  ]);
+  assertEquals(recorded.errors, []);
+});
+
+Deno.test('answerDl: a magnet link is logged and quoted without its trackers', async () => {
+  const lines: string[] = [];
+  const recorded = fresh();
+  const share: Share = {
+    ...fakeShare,
+    video: () => Promise.reject(new Error('This torrent holds 3 videos.')),
+  };
+  await answerDl(
+    {
+      ...deps(recorded, fakeMedia(1), share),
+      log: {
+        info: (message) => void lines.push(message),
+        warn: () => {},
+        error: (message) => void lines.push(message),
+      },
+    },
+    fakeResponder(recorded),
+    dl(TRACKED, 'link', 2, 'e03'),
+  );
+  assertEquals(
+    recorded.edits[0]?.content,
+    `Failed to download ${MAGNET}\n\`\`\`\nThis torrent holds 3 videos.\n\`\`\``,
+  );
+  assertEquals(lines.map((line) => line.replace(/ after .*$/, '')), [
+    `/dl link at 2x ${MAGNET} file "e03": failed`,
+  ]);
+});
+
+Deno.test('lateReply: what can still be had once Discord has stopped waiting', () => {
+  const late = `${MAGNET} is taking longer than the 15 minutes Discord allows for an answer`;
+  const asked = (mode: 'link' | 'file' | 'gif') => ({ url: TRACKED, mode, speed: 1 });
+  for (const mode of ['link', 'gif'] as const) {
+    assertEquals(
+      lateReply(asked(mode), true),
+      `${late}, so it cannot be posted here. It is still being made: run the same command ` +
+        'again in a few minutes, and it answers as soon as it is ready.',
+    );
+  }
+  assertEquals(
+    lateReply(asked('file'), true),
+    `${late}, so the file cannot be posted. Something this big needs ` +
+      '`as: Link that plays inline`: a link is kept once it is made.',
+  );
+  // Without a store a GIF is a file too, and there is nothing else to suggest.
+  for (const mode of ['file', 'gif'] as const) {
+    assertEquals(lateReply(asked(mode), false), `${late}, so the file cannot be posted.`);
+  }
+});
+
+Deno.test('answerDl: work that outlasts the time Discord gives an answer says so once, and sends nothing after', async () => {
+  const outcomes: ReadonlyArray<
+    readonly [string, () => Promise<never> | ReturnType<Share['video']>, string]
+  > = [
+    ['done late', () => fakeShare.video(MAGNET, 1), 'done in'],
+    ['failed late', () => Promise.reject(new Error('no seeders')), 'failed after'],
+  ];
+
+  for (const [name, finish, logged] of outcomes) {
+    const recorded = fresh();
+    const lines: string[] = [];
+    const record = (message: string) => void lines.push(message);
+    const slow: Share = {
+      ...fakeShare,
+      video: async () => {
+        await delay(60);
+        return await finish();
+      },
+    };
+    await answerDl(
+      { ...deps(recorded, fakeMedia(1), slow), log: { info: record, warn: record, error: record } },
+      fakeResponder(recorded),
+      dl(TRACKED),
+      20,
+    );
+
+    assertEquals(recorded.calls, ['defer', 'edit'], name);
+    assertStringIncludes(recorded.edits[0]?.content ?? '', 'run the same command again', name);
+    assertEquals(lines.length, 2, name);
+    assertStringIncludes(lines[0] ?? '', `/dl link ${MAGNET}: not done after 0.02 s`, name);
+    assertStringIncludes(lines[1] ?? '', logged, name);
+  }
+});
+
+Deno.test('answerDl: work that is done in time is answered as ever, with no word about waiting', async () => {
+  const recorded = fresh();
+  await answerDl(deps(recorded, fakeMedia(1), fakeShare), fakeResponder(recorded), dl(MAGNET), 50);
+  await delay(80);
+  assertEquals(recorded.calls, ['defer', 'edit']);
+  assertEquals(recorded.edits[0]?.content, '[Cat](https://v.example.com/video/x-a)');
 });

@@ -16,7 +16,7 @@
     "check": "deno fmt --check && deno lint && deno check",
     "setup": {
       "description": "One-time install of the programs the bot shells out to",
-      "command": "winget.exe install --exact --accept-source-agreements --accept-package-agreements --silent yt-dlp.yt-dlp Gyan.FFmpeg"
+      "command": "winget.exe install --exact --accept-source-agreements --accept-package-agreements --silent yt-dlp.yt-dlp Gyan.FFmpeg aria2.aria2"
     },
     "update": "deno update --latest"
   },

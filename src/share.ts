@@ -185,16 +185,16 @@ export const createShare = (deps: ShareDeps): Share => {
 
   // Every request asks the site again: the key is made of what it answers, and so is the title.
   return {
-    video: async (url, speed) => {
-      const info = await media.probe(url);
+    video: async (url, speed, file) => {
+      const info = await media.probe(url, file);
       const keys = videoKeys(info, speed);
       return {
         title: titleAt(info.title, speed),
         url: await once(keys.page, info, () => uploadVideo(info, keys, speed)),
       };
     },
-    gif: async (url, speed) => {
-      const info = await media.probe(url);
+    gif: async (url, speed, file) => {
+      const info = await media.probe(url, file);
       const key = gifKey(info, speed);
       return {
         title: titleAt(info.title, speed),

@@ -8,6 +8,7 @@ import { createMedia } from './src/media.ts';
 import { sweepTempDirs } from './src/process.ts';
 import { createR2Store } from './src/r2.ts';
 import { createShare } from './src/share.ts';
+import { createTorrents, PUBLIC_TRACKERS } from './src/torrent.ts';
 import type { Logger } from './src/types.ts';
 import { selfUpdate } from './src/ytdlp.ts';
 
@@ -57,7 +58,8 @@ try {
   const config = loadConfig(env);
   await sweepStaleTempDirs(log);
 
-  const media = createMedia(config.media, log);
+  const torrents = createTorrents({ trackers: PUBLIC_TRACKERS });
+  const media = createMedia(config.media, torrents, log);
   const share = config.share && createShare({
     media,
     store: createR2Store(config.share),

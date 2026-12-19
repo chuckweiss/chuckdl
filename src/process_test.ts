@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from '@std/assert';
 import { join } from '@std/path';
 import { HOUR } from './format.ts';
-import { run, sweepTempDirs, withTempDir } from './process.ts';
+import { execute, run, sweepTempDirs, withTempDir } from './process.ts';
 
 /** This very Deno as the program to run, so the tests need nothing else installed. */
 const deno = (script: string, timeoutMs = 60_000): Promise<string> =>
@@ -28,6 +28,30 @@ Deno.test('run kills a program that outlives its deadline and says so', async ()
   );
   assert(!error.message.includes('exited with code'));
   assert(performance.now() - started < 30_000);
+});
+
+Deno.test('execute resolves to how the program ended, whatever that was', async () => {
+  const ran = (script: string, timeoutMs = 60_000) =>
+    execute(Deno.execPath(), ['eval', script], { timeoutMs });
+
+  assertEquals(await ran('console.log("  out  "); console.error("  err  ")'), {
+    success: true,
+    code: 0,
+    timedOut: false,
+    stdout: 'out',
+    stderr: 'err',
+  });
+  // A program that says why on stdout and by its exit code, as aria2c does.
+  assertEquals(await ran('console.log("no seeders"); Deno.exit(7)'), {
+    success: false,
+    code: 7,
+    timedOut: false,
+    stdout: 'no seeders',
+    stderr: '',
+  });
+
+  const late = await ran('setTimeout(() => {}, 60_000)', 500);
+  assertEquals([late.success, late.timedOut], [false, true]);
 });
 
 Deno.test('withTempDir removes its directory, also when the work fails', async () => {

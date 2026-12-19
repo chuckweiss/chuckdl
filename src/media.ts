@@ -1,7 +1,10 @@
-/** The download and encode pipeline: yt-dlp, then exactly one ffmpeg pass, which copies whatever it can. */
+/**
+ * The download and encode pipeline: yt-dlp or, for a torrent, aria2c, then exactly one ffmpeg
+ * pass, which copies whatever it can.
+ */
 
 import { basename, extname, join } from '@std/path';
-import type { Logger, Media, MediaOptions } from './types.ts';
+import type { Logger, Media, MediaOptions, Torrents, VideoInfo } from './types.ts';
 import {
   AVIF_SHORT_SIDE,
   avifArgs,
@@ -23,6 +26,7 @@ import {
 import { megabytes, SECOND, seconds } from './format.ts';
 import { createLimiter } from './limit.ts';
 import { NORMAL_SPEED } from './speed.ts';
+import { isTorrentLink } from './torrent.ts';
 import { download, probe, type Wanted } from './ytdlp.ts';
 
 /** Downloads go one level down, so the finished file can keep the download's name. */
@@ -52,12 +56,16 @@ const describeProbe = (probe: MediaProbe): string => {
 const outputPath = (dir: string, source: string, extension: string): string =>
   join(dir, `${basename(source, extname(source))}.${extension}`);
 
-export const createMedia = (options: MediaOptions, log: Logger): Media => {
+export const createMedia = (options: MediaOptions, torrents: Torrents, log: Logger): Media => {
   const limit = createLimiter(CONCURRENT_JOBS);
 
-  const fetchSource = async (url: string, dir: string, wanted: Wanted): Promise<Source> => {
+  const fetchSource = async (info: VideoInfo, dir: string, wanted: Wanted): Promise<Source> => {
     const started = performance.now();
-    const path = await download(url, join(dir, SOURCE_DIR), options, wanted);
+    const into = join(dir, SOURCE_DIR);
+    // A torrent has one rendition of a video, so what is wanted of it changes nothing.
+    const path = isTorrentLink(info.url)
+      ? await torrents.download(info, into)
+      : await download(info.url, into, options, wanted);
     const elapsed = (performance.now() - started) / SECOND;
     const source = { path, probe: await probeFile(path) };
     log.info(
@@ -78,7 +86,7 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
   };
 
   return {
-    probe: (url) => probe(url, options),
+    probe: (url, file) => isTorrentLink(url) ? torrents.probe(url, file) : probe(url, options),
 
     video: (info, dir, budget, speed) =>
       limit(async () => {
@@ -88,7 +96,7 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
         const wanted: Wanted = speed === NORMAL_SPEED
           ? { kind: 'video', limits }
           : { kind: 'source', shortSide: limits.shortSide };
-        const source = await fetchSource(info.url, dir, wanted);
+        const source = await fetchSource(info, dir, wanted);
         const plan = planEncode(source.probe, options.codec, budget, speed);
         log.info(
           `plan for ${basename(source.path)} within ${megabytes(budget.aimBytes)}: ` +
@@ -119,7 +127,7 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
       limit(async () => {
         // Before the download, like a video's limits: a clip too long to animate costs nothing.
         checkAvifLength(info.durationSeconds, speed);
-        const source = await fetchSource(info.url, dir, {
+        const source = await fetchSource(info, dir, {
           kind: 'source',
           shortSide: AVIF_SHORT_SIDE,
         });

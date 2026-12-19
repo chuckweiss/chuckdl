@@ -1,11 +1,21 @@
 import { assertEquals } from '@std/assert';
-import { DAY, HOUR, megabytes, MINUTE, SECOND, seconds, span, userMessage } from './format.ts';
+import {
+  DAY,
+  gigabytes,
+  HOUR,
+  megabytes,
+  MINUTE,
+  SECOND,
+  seconds,
+  span,
+  userMessage,
+} from './format.ts';
 
 Deno.test('units of time are milliseconds', () => {
   assertEquals([SECOND, MINUTE, HOUR, DAY], [1000, 60_000, 3_600_000, 86_400_000]);
 });
 
-Deno.test('seconds, span and megabytes', () => {
+Deno.test('seconds, span, megabytes and gigabytes', () => {
   assertEquals(seconds(12.34), '12.3 s');
   assertEquals(seconds(0), '0.0 s');
   assertEquals(span(30 * SECOND), '30 s');
@@ -13,6 +23,8 @@ Deno.test('seconds, span and megabytes', () => {
   assertEquals(span(15 * MINUTE), '15 min');
   assertEquals(megabytes(4_191_215), '4.2 MB');
   assertEquals(megabytes(0), '0.0 MB');
+  assertEquals(gigabytes(20_000_000_000), '20.0 GB');
+  assertEquals(gigabytes(1_249_000_000), '1.2 GB');
 });
 
 Deno.test('userMessage: the error itself, never what caused it', () => {

@@ -545,3 +545,40 @@ Deno.test('share: a GIF at another speed is made at that speed and stored under 
   assertEquals(speeds, [0.5]);
   assertEquals(keys(), [GIF, slow]);
 });
+
+Deno.test('share: what picks a video out of a torrent reaches the probe, and each video is published as its own', async () => {
+  const hash = 'a'.repeat(40);
+  const magnet = `magnet:?xt=urn:btih:${hash}`;
+  const picks: Array<string | undefined> = [];
+  const { media } = fakeMedia();
+  const torrent: Media = {
+    ...media,
+    probe: (url, file) => {
+      picks.push(file);
+      const index = file ?? '1';
+      return Promise.resolve({
+        url,
+        extractor: 'torrent',
+        id: `${hash}-${index}`,
+        title: `Episode ${index}`,
+      });
+    },
+  };
+  const { store, keys } = fakeStore();
+  const share = shareOf(torrent, store);
+
+  assertEquals(await share.video(magnet, 1, '2'), {
+    title: 'Episode 2',
+    url: `https://v.example.com/video/torrent-${hash}-2`,
+  });
+  assertEquals(
+    (await share.gif(magnet, 1, '3')).url,
+    `https://v.example.com/gif/torrent-${hash}-3.avif`,
+  );
+  await share.video(magnet, 1);
+  assertEquals(picks, ['2', '3', undefined]);
+  assertEquals(keys().filter((key) => key.endsWith('.mp4')), [
+    `video/torrent-${hash}-2.mp4`,
+    `video/torrent-${hash}-1.mp4`,
+  ]);
+});

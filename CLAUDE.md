@@ -1,6 +1,6 @@
 # chuckdl
 
-Discord bot (Deno + discordeno) that downloads videos with yt-dlp and either shares them as links that embed inline in Discord (stored on Cloudflare R2) or uploads them as attachments.
+Discord bot (Deno + discordeno) that downloads videos with yt-dlp, or out of torrents with aria2c, and either shares them as links that embed inline in Discord (stored on Cloudflare R2) or uploads them as attachments.
 
 ## Commands
 
@@ -14,7 +14,7 @@ The bot runs live from the main checkout through a Windows scheduled task. Do ch
 
 - No classes, no `this`, no inheritance, no enums of our own. Plain data and functions.
 - Stateful things are built by a `createX(deps): X` factory that returns a readonly record of functions. State lives in the closure. The `X` type is declared before the factory.
-- Types first. Every module boundary has an explicit exported `type`. Prefer `Readonly<{...}>`, string-literal unions and discriminated unions. Never `any`; use `unknown` and narrow at the I/O edges (yt-dlp and ffprobe JSON, env).
+- Types first. Every module boundary has an explicit exported `type`. Prefer `Readonly<{...}>`, string-literal unions and discriminated unions. Never `any`; use `unknown` and narrow at the I/O edges (yt-dlp and ffprobe JSON, torrent files, env).
 - Dependencies are arguments. No module-level side effects or singletons. Only `main.ts` reads `Deno.env` and wires things together.
 - Pure core, thin effectful shell. Decisions (argument lists, encode plans, HTML, URL parsing) are pure functions with table-driven tests; processes and network calls are small wrappers around them.
 - `const` arrow functions, `async`/`await`, early returns. Errors are thrown `Error`s with a useful message, caught once at the edge (the interaction handler, the HTTP handler).

@@ -19,9 +19,12 @@ import { LINK_BUDGET, uploadBudget } from './budget.ts';
 import { probeFile } from './ffmpeg.ts';
 import { createMedia } from './media.ts';
 import { run, withTempDir } from './process.ts';
+import { createTorrents, PUBLIC_TRACKERS } from './torrent.ts';
 
 const url = Deno.env.get('E2E_URL') ?? '';
 const ignore = url === '';
+
+const torrents = createTorrents({ trackers: PUBLIC_TRACKERS });
 
 /** Discord gives a preview ten seconds in all, and the probe is only its first step. */
 const PROBE_BUDGET_MS = 10_000;
@@ -129,7 +132,7 @@ Deno.test({
   name: 'e2e: probe describes the video well inside the preview budget',
   ignore,
   fn: async () => {
-    const media = createMedia({ codec: 'h265' }, recorder().log);
+    const media = createMedia({ codec: 'h265' }, torrents, recorder().log);
 
     const started = performance.now();
     const info = await media.probe(url);
@@ -152,7 +155,7 @@ for (const codec of ['h265', 'h264'] as const) {
         const { log, lines } = recorder();
         const cwdBefore = await strays(Deno.cwd());
 
-        const media = createMedia({ codec }, log);
+        const media = createMedia({ codec }, torrents, log);
         const file = await media.video(await media.probe(url), dir, LINK_BUDGET, 1);
 
         await assertVideo(file, dir);
@@ -183,7 +186,7 @@ Deno.test({
     withTempDir(async (dir) => {
       const { log, lines } = recorder();
 
-      const media = createMedia({ codec: 'h265' }, log);
+      const media = createMedia({ codec: 'h265' }, torrents, log);
       const info = await media.probe(url);
       assert(info.durationSeconds, 'the probe should know the length');
       // 170 kbit/s for the whole file: too little for any rendition to be kept, and enough
@@ -207,7 +210,7 @@ Deno.test({
     withTempDir(async (dir) => {
       const { log, lines } = recorder();
 
-      const media = createMedia({ codec: 'h265' }, log);
+      const media = createMedia({ codec: 'h265' }, torrents, log);
       const file = await media.gif(await media.probe(url), dir, 1);
 
       assertEquals(dirname(file.path), dir);
@@ -239,7 +242,7 @@ for (const speed of [2, 0.5]) {
       withTempDir(async (dir) => {
         const { log, lines } = recorder();
 
-        const media = createMedia({ codec: 'h265' }, log);
+        const media = createMedia({ codec: 'h265' }, torrents, log);
         const info = await media.probe(url);
         assert(info.durationSeconds, 'the probe should know the length');
         const file = await media.video(info, dir, LINK_BUDGET, speed);
@@ -265,7 +268,7 @@ Deno.test({
   ignore,
   fn: () =>
     withTempDir(async (dir) => {
-      const media = createMedia({ codec: 'h265' }, recorder().log);
+      const media = createMedia({ codec: 'h265' }, torrents, recorder().log);
       const info = await media.probe(url);
       assert(info.durationSeconds, 'the probe should know the length');
       const file = await media.gif(info, dir, 4);

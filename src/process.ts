@@ -13,21 +13,30 @@ const STDERR_TAIL_LINES = 12;
 const TEMP_PREFIX = 'chuckdl_';
 
 /** The last `lines` lines of `text`. Progress bars redraw with a bare `\r`, so that counts as a break. */
-const tail = (text: string, lines: number): string =>
+export const tail = (text: string, lines: number): string =>
   text.trim().split(/[\r\n]+/).slice(-lines).join('\n');
 
+/** How a program ended. */
+export type Outcome = Readonly<{
+  success: boolean;
+  code: number;
+  /** Killed for passing its deadline, which is then why it did not succeed. */
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+}>;
+
 /**
- * Runs `command` with `args`, never through a shell, and resolves to its trimmed stdout.
- *
- * A non-zero exit rejects with the end of stderr, which is where yt-dlp and ffmpeg
- * put the line that explains the failure. Every run has a deadline: a program that never
- * exits would otherwise hold its request, and everyone waiting on the same video, forever.
+ * Runs `command` with `args`, never through a shell, and resolves to how it ended, whatever
+ * that was: for a program whose exit code says what went wrong. Every run has a deadline: a
+ * program that never exits would otherwise hold its request, and everyone waiting on the same
+ * video, forever.
  */
-export const run = async (
+export const execute = async (
   command: string,
   args: readonly string[],
   { timeoutMs }: RunOptions,
-): Promise<string> => {
+): Promise<Outcome> => {
   const signal = AbortSignal.timeout(timeoutMs);
   const { success, code, stdout, stderr } = await new Deno.Command(command, {
     args: [...args],
@@ -38,13 +47,30 @@ export const run = async (
   }).output();
 
   const decoder = new TextDecoder();
-  if (!success) {
-    if (signal.aborted) throw new Error(`${command} timed out after ${span(timeoutMs)}`);
-    const reason = tail(decoder.decode(stderr), STDERR_TAIL_LINES);
-    throw new Error(`${command} exited with code ${code}\n${reason}`);
-  }
+  return {
+    success,
+    code,
+    timedOut: !success && signal.aborted,
+    stdout: decoder.decode(stdout).trim(),
+    stderr: decoder.decode(stderr).trim(),
+  };
+};
 
-  return decoder.decode(stdout).trim();
+/**
+ * Runs `command` like `execute` and resolves to its trimmed stdout.
+ *
+ * A non-zero exit rejects with the end of stderr, which is where yt-dlp and ffmpeg
+ * put the line that explains the failure.
+ */
+export const run = async (
+  command: string,
+  args: readonly string[],
+  options: RunOptions,
+): Promise<string> => {
+  const { success, code, timedOut, stdout, stderr } = await execute(command, args, options);
+  if (success) return stdout;
+  if (timedOut) throw new Error(`${command} timed out after ${span(options.timeoutMs)}`);
+  throw new Error(`${command} exited with code ${code}\n${tail(stderr, STDERR_TAIL_LINES)}`);
 };
 
 /** Runs `use` with a fresh temporary directory, removed afterwards whether `use` succeeded or not. */

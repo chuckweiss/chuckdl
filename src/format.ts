@@ -14,6 +14,9 @@ export const span = (ms: number): string => ms < MINUTE ? `${ms / SECOND} s` : `
 /** `4.2 MB`, in the decimal megabytes Discord and Cloudflare count in. */
 export const megabytes = (bytes: number): string => `${(bytes / 1_000_000).toFixed(1)} MB`;
 
+/** `4.2 GB`, for what a megabyte count would make hard to read. */
+export const gigabytes = (bytes: number): string => `${(bytes / 1_000_000_000).toFixed(1)} GB`;
+
 /**
  * What a user is told about `error`: its own message and nothing else. The cause chain
  * stays in the log, because it names things that are nobody else's business (the storage
