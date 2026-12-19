@@ -24,6 +24,7 @@ import { uploadBudget } from './budget.ts';
 import { MINUTE, SECOND, seconds, userMessage } from './format.ts';
 import { isRecord, parseHttpUrl, positive } from './narrow.ts';
 import { withTempDir } from './process.ts';
+import { atSpeed, MAX_SPEED, MIN_SPEED, NORMAL_SPEED, parseSpeed } from './speed.ts';
 import type { Logger, Media, Share } from './types.ts';
 
 export type BotDeps = Readonly<{ token: string; media: Media; share?: Share; log: Logger }>;
@@ -36,8 +37,8 @@ export type DiscordBot = Readonly<{
 /** How the result is delivered. */
 export type Mode = 'link' | 'file' | 'gif';
 
-/** A validated `/dl` invocation. */
-export type DlRequest = Readonly<{ url: string; mode: Mode }>;
+/** A validated `/dl` invocation. `speed` is how fast the result plays: 1 is as it was made. */
+export type DlRequest = Readonly<{ url: string; mode: Mode; speed: number }>;
 
 export type ParseResult =
   | Readonly<{ ok: true; request: DlRequest }>
@@ -129,6 +130,16 @@ export const commandsFor = (canShare: boolean): CreateSlashApplicationCommand[] 
       required: false,
       choices: modesFor(canShare).map((mode) => ({ name: MODE_LABELS[mode], value: mode })),
     },
+    {
+      name: 'speed',
+      description:
+        `How fast it plays, from ${MIN_SPEED} to ${MAX_SPEED} (default: ${NORMAL_SPEED})`,
+      type: ApplicationCommandOptionTypes.Number,
+      required: false,
+      // Discord's own check, so a number out of range is refused before it is sent.
+      minValue: MIN_SPEED,
+      maxValue: MAX_SPEED,
+    },
   ],
 }];
 
@@ -155,7 +166,16 @@ export const parseRequest = (data: CommandData, canShare: boolean): ParseResult 
     };
   }
 
-  return { ok: true, request: { url, mode } };
+  const asked = option('speed');
+  const speed = asked === undefined ? NORMAL_SPEED : parseSpeed(asked);
+  if (speed === undefined) {
+    return {
+      ok: false,
+      message: `The speed has to be a number from ${MIN_SPEED} to ${MAX_SPEED}.`,
+    };
+  }
+
+  return { ok: true, request: { url, mode, speed } };
 };
 
 /** `text` cut to at most `max` UTF-16 units, marked with an ellipsis, never splitting a surrogate pair. */
@@ -261,25 +281,25 @@ const textMessage = (content: string, suppressEmbeds = false): InteractionCallba
 
 /** Does the work for one request and resolves to the message that replaces "thinking…". */
 const fulfil = async (
-  { url, mode }: DlRequest,
+  { url, mode, speed }: DlRequest,
   { media, share }: Pick<BotDeps, 'media' | 'share'>,
   uploadLimitBytes: number,
 ): Promise<InteractionCallbackData> => {
   // `parseRequest` lets `link` through only when sharing is set up.
   if (mode === 'link' && share !== undefined) {
-    const published = await share.video(url);
+    const published = await share.video(url, speed);
     return textMessage(linkReply(published.title, published.url));
   }
   // The link alone: Discord shows the animation in its place, and hides a link that is the
   // whole message.
-  if (mode === 'gif' && share !== undefined) return textMessage((await share.gif(url)).url);
+  if (mode === 'gif' && share !== undefined) return textMessage((await share.gif(url, speed)).url);
 
   return await withTempDir(async (dir) => {
     const info = await media.probe(url);
     const file = await (mode === 'gif'
-      ? media.gif(info, dir)
+      ? media.gif(info, dir, speed)
       // Made to fit what Discord takes here, or the upload would be refused for its size.
-      : media.video(info, dir, uploadBudget(uploadLimitBytes)));
+      : media.video(info, dir, uploadBudget(uploadLimitBytes), speed));
     // Read into memory here, because the directory is gone by the time the reply is sent.
     const blob = new Blob([await Deno.readFile(file.path)]);
     return { files: [{ name: basename(file.path), blob }], allowedMentions: NO_MENTIONS };
@@ -327,15 +347,16 @@ export const answerDl = async (
     return;
   }
 
-  const { url, mode } = parsed.request;
+  const { url, mode, speed } = parsed.request;
+  const asked = `/dl ${mode}${atSpeed(speed)} ${url}`;
   const started = performance.now();
   const elapsed = (): string => seconds((performance.now() - started) / SECOND);
   try {
     await responder.defer();
     await send(responder, await fulfil(parsed.request, deps, responder.uploadLimitBytes));
-    log.info(`/dl ${mode} ${url}: ok in ${elapsed()}`);
+    log.info(`${asked}: ok in ${elapsed()}`);
   } catch (error) {
-    log.error(`/dl ${mode} ${url}: failed after ${elapsed()}`, error);
+    log.error(`${asked}: failed after ${elapsed()}`, error);
     const content = isTooLarge(error) ? tooLargeReply(canShare) : failureReply(url, error);
     // Embeds suppressed: the reply quotes the URL, and a preview of it would only be noise.
     await responder.edit(textMessage(content, true))

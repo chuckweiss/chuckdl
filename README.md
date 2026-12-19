@@ -5,7 +5,7 @@ It runs on a Windows PC with an NVIDIA GPU, which it uses for the encoding it ca
 Written in Deno with discordeno.
 
 ```
-/dl url:<video url> [as: link | file | gif]
+/dl url:<video url> [as: link | file | gif] [speed: 0.25 to 4]
 ```
 
 | Mode   | What you get                                                                                                                                                                                    |
@@ -21,6 +21,7 @@ A video is encoded only when one of these is true:
 - The site has it in neither codec. Then a rendition no bigger than the encode will be is downloaded, since it will be encoded anyway.
 - It is not 8-bit 4:2:0 (10-bit HDR phone footage, for example), which not every player handles.
 - No rendition of 360p or more in those codecs is small enough, or the site did not say how big the download was and it turned out too big.
+- It was asked for at another [speed](#speed-faster-or-slower).
 
 An encode is made for speed, not looks: at most 720p (the cap is on the shorter side, so portrait video is at most 720 wide), at a low bitrate, decoded and encoded on the GPU. Ten minutes of 720p60 take about 18 seconds; 4K is the slow case, at about 7 times real time. Its codec is the one `VIDEO_CODEC` names: H.265 by default, because it is smaller and saves to iPhone Photos, or `h264`. `VIDEO_CODEC` changes nothing about a video that is kept as it is.
 
@@ -62,6 +63,18 @@ Discord does not show an AVIF as it is. Its proxy converts the file to an animat
 - A clip that would need fewer than 10 frames a second (anything over about 3 minutes 20) is refused with a message that says to share it as a video. A length the site states is checked before anything is downloaded.
 
 Five seconds of 1080p60 stay as they are. Forty seconds of it become 920x518 at 30 fps, and three minutes become 704x396 at 10 fps. Whatever the source is, the result is 8-bit BT.709, encoded on the GPU at high quality: Discord's WebP keeps no more than that.
+
+### Speed: faster or slower
+
+`speed` takes a number from 0.25 to 4 and works with all three modes. `speed: 2` plays twice as fast for half as long, `speed: 0.5` is slow motion, and left out nothing is re-timed.
+
+- **A video** at another speed is always an encode, since nothing a site serves plays at another speed: 720p at most, like any other encode. Its sound is re-timed with it and keeps its pitch.
+- It is sized by the length it plays for, so a video too long to upload at its own speed may fit at twice that, and one slowed down may have to be smaller.
+- **Sped up**, it keeps the frame rate it had and loses the frames in between. **Slowed down**, it keeps every frame and shows each for longer: half speed of a 30 fps video is 15 fps. Nothing is invented to go between them.
+- **A GIF** counts its 2,000 frames after the change of speed. A clip of 3:33 is too long to animate as it is, and at `speed: 2` becomes 1:46 at 17 fps. Slowing a clip down adds no frames, so it can be animated exactly when the clip can at its own speed.
+- Each speed is stored as a video of its own, in a folder named for the speed (`video/2x/youtube-dQw4w9WgXcQ`), and the title in the link says so: `Title (2x)`.
+
+Measured on a 3:33 music video: `speed: 2` took 16 seconds, two of them the encode, and came out as 1:46 of 720p in 19 MB. `speed: 0.5` took 20 seconds and came out as 7:06 in 30 MB.
 
 ## Quick start (upload only)
 
@@ -143,6 +156,7 @@ The bot replies with `[title](https://v.example.com/video/youtube-dQw4w9WgXcQ)`.
 - A person who opens the link in a browser gets the video with its title and a download link.
 - The page is stored last and is the one the bot looks for before downloading, then the video. A video already in the bucket is not downloaded again; an upload that stopped halfway, or a page whose video the lifecycle rule has already removed, is done again from the start.
 - The names say nothing about the codec, so changing `VIDEO_CODEC` does not remake videos that are already stored. They are replaced once the lifecycle rule has removed them.
+- A video at another speed is three objects of its own, one folder down: `video/2x/youtube-dQw4w9WgXcQ` and the same with `.mp4` and `.jpg`. A GIF is `gif/2x/youtube-dQw4w9WgXcQ.avif`.
 
 ## Run at startup on Windows
 
@@ -205,6 +219,7 @@ Manual experiments in Discord:
 | `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs                   |
 | `src/format.ts`  | Time units; sizes, durations and error messages as text                 |
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
+| `src/speed.ts`   | What a playback speed may be, and how it is written                     |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                    |
 | `src/avif.ts`    | What Discord animates, and the plan and ffmpeg arguments for an AVIF    |
 | `src/budget.ts`  | The sizes Discord plays and takes, and what a video may spend to fit    |

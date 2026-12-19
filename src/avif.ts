@@ -15,11 +15,18 @@ import {
   lowestTerms,
   type MediaProbe,
   QUIET_ARGS,
+  rateText,
+  retimed,
   type Size,
 } from './ffmpeg.ts';
 import { positive } from './narrow.ts';
+import { atSpeed, NORMAL_SPEED } from './speed.ts';
 
-/** What the plan is made from: ffprobe's view of the downloaded file's video stream. */
+/**
+ * What the plan is made from: ffprobe's view of the downloaded file's video stream, with its
+ * frame rate and its length as they are at the speed it is to play at. Both limits are about
+ * what is shown, and a clip at twice the speed shows twice the frames a second for half as long.
+ */
 export type AvifSource = Readonly<{
   /** The stream's index in the file. */
   index: number;
@@ -29,6 +36,8 @@ export type AvifSource = Readonly<{
   /** The average rate, so variable-rate phone video is counted by the frames it really has. */
   frameRate: FrameRate;
   durationSeconds: number;
+  /** How fast it is to play: 1 is as it was made. */
+  speed: number;
   pixelFormat?: string;
   colour?: Colour;
 }>;
@@ -44,6 +53,8 @@ export type SourceColour = Readonly<{
 export type AvifPlan = Readonly<{
   index: number;
   source: Size;
+  speed: number;
+  /** The source's rate at that speed. */
   sourceFrameRate: FrameRate;
   size: Size;
   frameRate: FrameRate;
@@ -86,8 +97,11 @@ const MAX_FPS = 60;
  */
 const MIN_FPS = 9.9;
 
-/** Larger gains nothing in Discord's viewer, which is about 1536x864 on an ordinary screen. */
-const MAX_SHORT_SIDE = 1080;
+/**
+ * Larger gains nothing in Discord's viewer, which is about 1536x864 on an ordinary screen.
+ * Nothing bigger is worth downloading for one either.
+ */
+export const AVIF_SHORT_SIDE = 1080;
 
 /**
  * NVENC's constant-quality target. On 1080p60 animation, cq 20 scored VMAF 97.7 at 5.0 MB for
@@ -192,8 +206,8 @@ export const costPerFrame = (pixels: number): number => {
 export const conversionSeconds = (size: Size, frames: number): number =>
   CONVERSION_OVERHEAD + frames * costPerFrame(size.width * size.height);
 
-/** Pure. The part of a probed download that a plan is made from. */
-export const avifSource = (probe: MediaProbe): AvifSource => {
+/** Pure. The part of a probed download that a plan is made from, as it is when played at `speed`. */
+export const avifSource = (probe: MediaProbe, speed: number = NORMAL_SPEED): AvifSource => {
   const { video, durationSeconds } = probe;
   if (!video) throw new Error('The download has no video stream');
   if (!video.frameRate) throw new Error('The download does not say how fast its frames go by');
@@ -201,16 +215,17 @@ export const avifSource = (probe: MediaProbe): AvifSource => {
     index: video.index,
     width: video.width,
     height: video.height,
-    frameRate: video.frameRate,
-    durationSeconds,
+    frameRate: retimed(video.frameRate, speed),
+    durationSeconds: durationSeconds / speed,
+    speed,
     ...(video.pixelFormat === undefined ? {} : { pixelFormat: video.pixelFormat }),
     ...(video.colour === undefined ? {} : { colour: video.colour }),
   };
 };
 
-const tooLong = (durationSeconds: number, slowestFps: number): Error =>
+const tooLong = (durationSeconds: number, slowestFps: number, speed: number): Error =>
   new Error(
-    `The clip is ${clock(durationSeconds)} long, too long for an animated AVIF: ` +
+    `The clip is ${clock(durationSeconds)} long${atSpeed(speed)}, too long for an animated AVIF: ` +
       `Discord shows at most ${FRAME_CAP} frames, which at ${
         Number(slowestFps.toFixed(1))
       } fps is ` +
@@ -220,11 +235,18 @@ const tooLong = (durationSeconds: number, slowestFps: number): Error =>
 /**
  * Pure. Throws for a clip too long at any frame rate, which a site's own word for the length
  * settles before anything is downloaded. A length that is not known is found out afterwards.
+ *
+ * Sped up, a clip sheds frames, so what counts is the length it plays for. Slowed down, it has
+ * the frames it came with and no more, each shown for longer, so its own length still does.
  */
-export const checkAvifLength = (durationSeconds: number | undefined): void => {
-  if (durationSeconds !== undefined && durationSeconds * MIN_FPS > FRAME_CAP) {
-    throw tooLong(durationSeconds, Math.ceil(MIN_FPS));
-  }
+export const checkAvifLength = (
+  durationSeconds: number | undefined,
+  speed: number = NORMAL_SPEED,
+): void => {
+  if (durationSeconds === undefined) return;
+  const faster = Math.max(speed, NORMAL_SPEED);
+  const seconds = durationSeconds / faster;
+  if (seconds * MIN_FPS > FRAME_CAP) throw tooLong(seconds, Math.ceil(MIN_FPS), faster);
 };
 
 /**
@@ -237,14 +259,22 @@ const chooseFrameRate = (source: AvifSource): FrameRate => {
   const { numerator, denominator } = source.frameRate;
   const sourceFps = fps(source.frameRate);
   const first = Math.max(1, Math.ceil(sourceFps / MAX_FPS - 1e-9));
+  // Slow motion is as smooth as the frames the clip came with, so the floor slows down with
+  // it: what is kept is never less than 10 of them for each second of the clip itself, and
+  // a clip that can be animated at its own speed can be animated at any slower one.
+  const floor = MIN_FPS * Math.min(source.speed, NORMAL_SPEED);
   // A source already slower than the floor is kept as it is: it has no frames to spare.
-  const last = Math.max(first, Math.floor(sourceFps / MIN_FPS));
+  const last = Math.max(first, Math.floor(sourceFps / floor + 1e-9));
   for (let every = first; every <= last; every++) {
     const candidate = lowestTerms(numerator, denominator * every);
     if (framesAt(source.durationSeconds, candidate) <= FRAME_CAP) return candidate;
   }
 
-  throw tooLong(source.durationSeconds, fps(lowestTerms(numerator, denominator * last)));
+  throw tooLong(
+    source.durationSeconds,
+    fps(lowestTerms(numerator, denominator * last)),
+    source.speed,
+  );
 };
 
 /** The source's size with its shorter side at `shortSide`, aspect ratio kept, both sides even. */
@@ -259,7 +289,7 @@ const sizeAt = (source: Size, shortSide: number): Size => {
 
 /** The largest size, never above the source's or 1080 on the short side, that converts in time. */
 const chooseSize = (source: Size, frames: number): Size => {
-  const start = even(Math.min(source.width, source.height, MAX_SHORT_SIDE));
+  const start = even(Math.min(source.width, source.height, AVIF_SHORT_SIDE));
   for (let shortSide = start; shortSide >= 2; shortSide -= 2) {
     const size = sizeAt(source, shortSide);
     if (conversionSeconds(size, frames) <= TIME_BUDGET) return size;
@@ -309,6 +339,7 @@ export const planAvif = (source: AvifSource): AvifPlan => {
   return {
     index: source.index,
     source: { width, height },
+    speed: source.speed,
     sourceFrameRate: source.frameRate,
     size,
     frameRate,
@@ -317,11 +348,6 @@ export const planAvif = (source: AvifSource): AvifPlan => {
     colour: sourceColour(source),
   };
 };
-
-const rateText = (frameRate: FrameRate): string =>
-  frameRate.denominator === 1
-    ? String(frameRate.numerator)
-    : `${frameRate.numerator}/${frameRate.denominator}`;
 
 /**
  * Scaling, colour conversion to BT.709 limited range and 8-bit 4:2:0 in one swscale pass, which
@@ -351,10 +377,12 @@ const scaleFilter = (plan: AvifPlan): string => {
  * Always an encode, never a stream copy: a stream-copied AV1 track was once taken by Discord
  * for a still picture. The `fps` filter makes the frame count exactly what the plan counted;
  * `-frames:v` is a backstop so a container that understated its duration still cannot pass
- * the cap.
+ * the cap. At another speed every frame is given its new time first, and the `fps` filter
+ * then picks from the frames as they go by at that speed.
  */
 export const avifArgs = (input: string, output: string, plan: AvifPlan): string[] => {
   const { numerator, denominator } = plan.frameRate;
+  const retime = plan.speed === NORMAL_SPEED ? [] : [`setpts=PTS/${plan.speed}`];
   return [
     ...QUIET_ARGS,
     ...GPU_DECODE_ARGS,
@@ -371,7 +399,7 @@ export const avifArgs = (input: string, output: string, plan: AvifPlan): string[
     '-1',
     '-vf',
     // Rate first, so frames that are dropped are never scaled.
-    [`fps=${numerator}/${denominator}`, scaleFilter(plan), 'format=yuv420p'].join(','),
+    [...retime, `fps=${numerator}/${denominator}`, scaleFilter(plan), 'format=yuv420p'].join(','),
     '-frames:v',
     String(FRAME_CAP),
     '-c:v',
@@ -424,6 +452,7 @@ export const describeAvifPlan = (plan: AvifPlan): string => {
     slowed
       ? `${rateText(plan.sourceFrameRate)} to ${rateText(plan.frameRate)} fps`
       : `${rateText(plan.frameRate)} fps`,
+    ...(plan.speed === NORMAL_SPEED ? [] : [atSpeed(plan.speed).trim()]),
     `${plan.frames} frames`,
     `Discord ~${plan.predictedSeconds.toFixed(1)} s`,
     ...(recoloured

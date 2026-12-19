@@ -2,6 +2,7 @@ import { assert, assertAlmostEquals, assertEquals, assertThrows } from '@std/ass
 import type { FrameRate, MediaProbe, Size } from './ffmpeg.ts';
 import {
   avifArgs,
+  type AvifPlan,
   type AvifSource,
   avifSource,
   checkAvifLength,
@@ -22,6 +23,7 @@ const source = (overrides: Partial<AvifSource> = {}): AvifSource => ({
   height: 1080,
   frameRate: fps(60),
   durationSeconds: 5,
+  speed: 1,
   pixelFormat: 'yuv420p',
   colour: { matrix: 'bt709', range: 'tv', primaries: 'bt709', transfer: 'bt709' },
   ...overrides,
@@ -269,6 +271,7 @@ Deno.test('avifSource takes what a plan needs from a probed download', () => {
     height: 1920,
     frameRate: fps(30000, 1001),
     durationSeconds: 12.5,
+    speed: 1,
     pixelFormat: 'yuv420p',
     colour: { matrix: 'bt709' },
   });
@@ -277,7 +280,7 @@ Deno.test('avifSource takes what a plan needs from a probed download', () => {
   const bare = { index: 0, codec: 'h264', width: 640, height: 360 };
   assertEquals(
     avifSource({ durationSeconds: 3, bytes: 1, video: { ...bare, frameRate: fps(25) } }),
-    { index: 0, width: 640, height: 360, frameRate: fps(25), durationSeconds: 3 },
+    { index: 0, width: 640, height: 360, frameRate: fps(25), durationSeconds: 3, speed: 1 },
   );
   assertThrows(() => avifSource({ durationSeconds: 3, bytes: 1 }), Error, 'no video stream');
   assertThrows(
@@ -365,9 +368,10 @@ Deno.test('avifArgs encodes a silent, looping, 8-bit BT.709 AVIF on the GPU', ()
   ]);
 });
 
+const valueAfter = (args: readonly string[], flag: string): string | undefined =>
+  args[args.indexOf(flag) + 1];
+
 Deno.test('avifArgs follows the plan: rate, size, colour, keyframes and timescale', () => {
-  const valueAfter = (args: readonly string[], flag: string): string | undefined =>
-    args[args.indexOf(flag) + 1];
   const cases: ReadonlyArray<
     readonly [string, Partial<AvifSource>, Readonly<Record<string, string>>, readonly string[]]
   > = [
@@ -466,4 +470,156 @@ Deno.test('every plan up to the longest clip stays within both limits', () => {
       }
     }
   }
+});
+
+/** A 1080p30 download of `durationSeconds`, as ffprobe describes it. */
+const download = (durationSeconds: number): MediaProbe => ({
+  durationSeconds,
+  bytes: 1,
+  video: {
+    index: 0,
+    codec: 'h264',
+    width: 1920,
+    height: 1080,
+    pixelFormat: 'yuv420p',
+    frameRate: fps(30),
+    colour: BT709,
+  },
+});
+
+Deno.test('avifSource at another speed: the frames go by that much faster for that much less time', () => {
+  const cases: ReadonlyArray<readonly [number, FrameRate, number]> = [
+    [1, fps(30), 10],
+    [2, fps(60), 5],
+    [4, fps(120), 2.5],
+    [0.5, fps(15), 20],
+    [0.25, fps(15, 2), 40],
+  ];
+  for (const [speed, frameRate, durationSeconds] of cases) {
+    const { index, width, height, ...timing } = avifSource(download(10), speed);
+    assertEquals([index, width, height], [0, 1920, 1080]);
+    assertEquals(timing, {
+      frameRate,
+      durationSeconds,
+      speed,
+      pixelFormat: 'yuv420p',
+      colour: BT709,
+    });
+  }
+});
+
+Deno.test('planAvif at another speed keeps the frames it can show and drops the rest', () => {
+  type Expected = Readonly<{ frameRate: FrameRate; frames: number }>;
+  const cases: ReadonlyArray<readonly [string, number, number, Expected]> = [
+    ['as it was made', 10, 1, { frameRate: fps(30), frames: 300 }],
+    // 30 fps at twice the speed is 60, which Discord still shows: nothing is lost.
+    ['twice as fast, every frame kept', 10, 2, { frameRate: fps(60), frames: 300 }],
+    // At four times it would be 120 fps, so every other frame goes.
+    ['four times as fast, half the frames', 10, 4, { frameRate: fps(60), frames: 150 }],
+    // Slowed down there is nothing to add: the same frames, each shown for longer.
+    ['half as fast', 10, 0.5, { frameRate: fps(15), frames: 300 }],
+    ['a quarter as fast, under the usual floor', 10, 0.25, { frameRate: fps(15, 2), frames: 300 }],
+    // 250 s is too long to animate at any rate, and 125 s is not.
+    ['too long until it is sped up', 250, 2, { frameRate: fps(15), frames: 1875 }],
+    // 70 s is 2,100 frames, so every other one goes, as it would at the clip's own speed.
+    ['slowed, and thinned no more than it would be anyway', 70, 0.5, {
+      frameRate: fps(15, 2),
+      frames: 1050,
+    }],
+    ['a long clip at a quarter of the speed', 200, 0.25, { frameRate: fps(5, 2), frames: 2000 }],
+  ];
+  for (const [name, seconds, speed, expected] of cases) {
+    const plan = planAvif(avifSource(download(seconds), speed));
+    assertEquals({ frameRate: plan.frameRate, frames: plan.frames }, expected, name);
+    assertEquals(plan.speed, speed, name);
+    assert(plan.frames <= 2000, name);
+    assert(plan.predictedSeconds <= 18, name);
+  }
+
+  assertThrows(() => planAvif(avifSource(download(250))), Error, 'The clip is 4:10 long, too long');
+  // What is too long at its own speed is too long slowed down: it has the same frames.
+  assertThrows(
+    () => planAvif(avifSource(download(250), 0.5)),
+    Error,
+    'The clip is 8:20 long at 0.5x, too long for an animated AVIF: Discord shows at most ' +
+      '2000 frames, which at 5 fps is 6:40. Share it as a video instead.',
+  );
+});
+
+Deno.test('planAvif: a slowed clip shows the frames it would at its own speed, for longer', () => {
+  const rates = [fps(24), fps(25), fps(30000, 1001), fps(30), fps(50), fps(60)];
+  const attempt = (source: () => AvifSource): AvifPlan | undefined => {
+    try {
+      return planAvif(source());
+    } catch {
+      return undefined;
+    }
+  };
+  let planned = 0;
+  let refused = 0;
+  for (const frameRate of rates) {
+    for (const seconds of [3, 40, 90, 150, 200]) {
+      const probe = download(seconds);
+      const clip: MediaProbe = { ...probe, video: probe.video && { ...probe.video, frameRate } };
+      const own = attempt(() => avifSource(clip));
+      for (const speed of [0.25, 0.5, 0.75]) {
+        const name = `${seconds} s of ${frameRate.numerator}/${frameRate.denominator} at ${speed}`;
+        const slowed = attempt(() => avifSource(clip, speed));
+        // What cannot be animated at its own speed cannot be slowed down either, and the reverse.
+        assertEquals(slowed === undefined, own === undefined, name);
+        if (!own || !slowed) {
+          refused++;
+          continue;
+        }
+        planned++;
+        // One frame of slack: the same product, rounded after a different division.
+        assertAlmostEquals(slowed.frames, own.frames, 1, name);
+        assertAlmostEquals(
+          slowed.frameRate.numerator / slowed.frameRate.denominator,
+          own.frameRate.numerator / own.frameRate.denominator * speed,
+          1e-9,
+          name,
+        );
+        assertEquals(slowed.size, own.size, name);
+      }
+    }
+  }
+  // Both kinds were met, or the loop above proved nothing about one of them.
+  assert(planned > 0 && refused > 0, `${planned} planned, ${refused} refused`);
+});
+
+Deno.test('avifArgs at another speed give every frame its new time before choosing among them', () => {
+  const filterOf = (speed: number): string =>
+    valueAfter(avifArgs('in', 'out.avif', planAvif(avifSource(download(10), speed))), '-vf') ?? '';
+  assert(filterOf(1).startsWith('fps=30/1,'), filterOf(1));
+  assert(filterOf(2).startsWith('setpts=PTS/2,fps=60/1,'), filterOf(2));
+  assert(filterOf(4).startsWith('setpts=PTS/4,fps=60/1,'), filterOf(4));
+  assert(filterOf(0.25).startsWith('setpts=PTS/0.25,fps=15/2,'), filterOf(0.25));
+
+  // 1.5 s to start and 0.041 s for each of 150 frames of 1080p.
+  assertEquals(
+    describeAvifPlan(planAvif(avifSource(download(10), 4))),
+    'av1_nvenc cq 20, 1920x1080, 120 to 60 fps, at 4x, 150 frames, Discord ~7.7 s',
+  );
+});
+
+Deno.test('checkAvifLength at another speed: faster sheds frames, slower adds none', () => {
+  // 203 s is too long as it is, and 101.5 s is not.
+  checkAvifLength(203, 2);
+  checkAvifLength(404, 2);
+  assertThrows(
+    () => checkAvifLength(406, 2),
+    Error,
+    'The clip is 3:23 long at 2x, too long for an animated AVIF',
+  );
+  // Slowed down, a clip has the frames it came with: its own length is what counts.
+  for (const speed of [0.25, 0.5, 0.75]) {
+    checkAvifLength(202, speed);
+    assertThrows(
+      () => checkAvifLength(203, speed),
+      Error,
+      'The clip is 3:23 long, too long for an animated AVIF',
+    );
+  }
+  checkAvifLength(undefined, 4);
 });

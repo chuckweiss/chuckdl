@@ -240,3 +240,42 @@ Deno.test('downloadLimits: a video too long to post fails before it is downloade
   );
   assertThrows(() => downloadLimits(11 * 60, UPLOAD), Error, 'This video is 11.0 minutes long');
 });
+
+Deno.test('fitEncode and downloadLimits go by the length a video plays for at its speed', () => {
+  const tenMebibytes = uploadBudget(10 * 1024 * 1024);
+  for (const budget of [LINK_BUDGET, tenMebibytes]) {
+    for (const speed of [0.25, 0.5, 1.25, 2, 4]) {
+      for (const played of [30, 180, 400]) {
+        // The same video, arriving at whatever length plays for `played` seconds at `speed`.
+        const came = played * speed;
+        assertEquals(
+          fitEncode(came, 128_000, budget, speed),
+          fitEncode(played, 128_000, budget),
+          `${came} s at ${speed}`,
+        );
+        assertEquals(
+          downloadLimits(came, budget, speed).shortSide,
+          downloadLimits(played, budget).shortSide,
+          `${came} s at ${speed}`,
+        );
+      }
+    }
+  }
+  // A length nobody stated limits nothing, at any speed.
+  assertEquals(downloadLimits(undefined, tenMebibytes, 2).shortSide, 720);
+
+  // Six minutes at half speed are twelve, and the refusal says which of the two it means.
+  assertThrows(
+    () => fitEncode(360, 128_000, tenMebibytes, 0.5),
+    Error,
+    'This video is 12.0 minutes long at 0.5x. Discord takes no file over 10.5 MB here, which ' +
+      'at the smallest size worth watching is about 9.8 minutes.',
+  );
+  assertThrows(
+    () => downloadLimits(360, tenMebibytes, 0.5),
+    Error,
+    'This video is 12.0 minutes long at 0.5x.',
+  );
+  // And twelve at double speed are six, which fit.
+  assertEquals(fitEncode(720, 128_000, tenMebibytes, 2).shortSide, 360);
+});

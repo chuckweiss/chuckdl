@@ -7,6 +7,7 @@ import { createMemo } from './memo.ts';
 import { previewPage } from './pages.ts';
 import { withTempDir } from './process.ts';
 import { evictions } from './room.ts';
+import { NORMAL_SPEED, speedLabel } from './speed.ts';
 import type { Logger, Media, MediaFile, Share, Store, Upload, VideoInfo } from './types.ts';
 
 export type ShareDeps = Readonly<{
@@ -45,11 +46,19 @@ type Source = Pick<VideoInfo, 'extractor' | 'id'>;
 const nameOf = (info: Source): string => `${safe(info.extractor.toLowerCase())}-${safe(info.id)}`;
 
 /**
- * Pure. The keys a video is stored under: `video/<extractor>-<id>` for the page, and the
- * same with `.mp4` and `.jpg`, e.g. `video/youtube-dQw4w9WgXcQ.mp4`.
+ * Where what plays at `speed` is kept: with everything else at the speed it was made, and in
+ * a folder named for the speed otherwise (`2x/`). Each speed is then a video of its own, with
+ * its own link, and asking for one never hands back another.
  */
-export const videoKeys = (info: Source): VideoKeys => {
-  const page = `${VIDEOS}${nameOf(info)}`;
+const folderOf = (speed: number): string => speed === NORMAL_SPEED ? '' : `${speedLabel(speed)}/`;
+
+/**
+ * Pure. The keys a video is stored under: `video/<extractor>-<id>` for the page, and the
+ * same with `.mp4` and `.jpg`, e.g. `video/youtube-dQw4w9WgXcQ.mp4`. At another speed,
+ * `video/2x/youtube-dQw4w9WgXcQ`.
+ */
+export const videoKeys = (info: Source, speed: number = NORMAL_SPEED): VideoKeys => {
+  const page = `${VIDEOS}${folderOf(speed)}${nameOf(info)}`;
   return { page, video: `${page}.mp4`, poster: `${page}.jpg` };
 };
 
@@ -57,7 +66,12 @@ export const videoKeys = (info: Source): VideoKeys => {
  * Pure. The key a video's animation is stored under, e.g. `gif/youtube-dQw4w9WgXcQ.avif`. The
  * extension stays, because the link is the file itself and Discord shows it as a picture.
  */
-export const gifKey = (info: Source): string => `${GIFS}${nameOf(info)}.avif`;
+export const gifKey = (info: Source, speed: number = NORMAL_SPEED): string =>
+  `${GIFS}${folderOf(speed)}${nameOf(info)}.avif`;
+
+/** Pure. A title that says so when the video does not play at the speed it was made. */
+export const titleAt = (title: string, speed: number): string =>
+  speed === NORMAL_SPEED ? title : `${title} (${speedLabel(speed)})`;
 
 /** One object to store, and what it weighs. */
 type Item = Readonly<{ key: string; upload: Upload; bytes: number }>;
@@ -117,15 +131,15 @@ export const createShare = (deps: ShareDeps): Share => {
       for (const { key, upload } of items) await stored(store.put(key, upload));
     });
 
-  const uploadVideo = async (info: VideoInfo, keys: VideoKeys): Promise<string> => {
+  const uploadVideo = async (info: VideoInfo, keys: VideoKeys, speed: number): Promise<string> => {
     const url = store.url(keys.page);
     if (await stored(isStored(keys))) return url;
 
     const bytes = await withTempDir(async (dir) => {
-      const video = await media.video(info, dir, LINK_BUDGET);
+      const video = await media.video(info, dir, LINK_BUDGET, speed);
       const poster = await media.poster(video, dir);
       const page = previewPage({
-        title: info.title,
+        title: titleAt(info.title, speed),
         videoUrl: store.url(keys.video),
         posterUrl: store.url(keys.poster),
         width: video.width,
@@ -145,12 +159,12 @@ export const createShare = (deps: ShareDeps): Share => {
     return url;
   };
 
-  const uploadGif = async (info: VideoInfo, key: string): Promise<string> => {
+  const uploadGif = async (info: VideoInfo, key: string, speed: number): Promise<string> => {
     const url = store.url(key);
     if (await stored(store.has(key))) return url;
 
     const bytes = await withTempDir(async (dir) => {
-      const gif = await media.gif(info, dir);
+      const gif = await media.gif(info, dir, speed);
       await keep([fileItem(key, gif, 'image/avif')]);
       return gif.bytes;
     });
@@ -171,15 +185,21 @@ export const createShare = (deps: ShareDeps): Share => {
 
   // Every request asks the site again: the key is made of what it answers, and so is the title.
   return {
-    video: async (url) => {
+    video: async (url, speed) => {
       const info = await media.probe(url);
-      const keys = videoKeys(info);
-      return { title: info.title, url: await once(keys.page, info, () => uploadVideo(info, keys)) };
+      const keys = videoKeys(info, speed);
+      return {
+        title: titleAt(info.title, speed),
+        url: await once(keys.page, info, () => uploadVideo(info, keys, speed)),
+      };
     },
-    gif: async (url) => {
+    gif: async (url, speed) => {
       const info = await media.probe(url);
-      const key = gifKey(info);
-      return { title: info.title, url: await once(key, info, () => uploadGif(info, key)) };
+      const key = gifKey(info, speed);
+      return {
+        title: titleAt(info.title, speed),
+        url: await once(key, info, () => uploadGif(info, key, speed)),
+      };
     },
   };
 };

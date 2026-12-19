@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { join } from '@std/path';
-import type { InteractionCallbackData } from 'discordeno';
+import { ApplicationCommandOptionTypes, type InteractionCallbackData } from 'discordeno';
 import { uploadBudget } from './budget.ts';
 import {
   answerDl,
@@ -23,11 +23,12 @@ import {
 } from './bot.ts';
 import type { Budget, Logger, Media, Share, VideoInfo } from './types.ts';
 
-const dl = (url?: string, as?: string): CommandData => ({
+const dl = (url?: string, as?: string, speed?: string | number | boolean): CommandData => ({
   name: 'dl',
   options: [
     ...(url === undefined ? [] : [{ name: 'url', value: url }]),
     ...(as === undefined ? [] : [{ name: 'as', value: as }]),
+    ...(speed === undefined ? [] : [{ name: 'speed', value: speed }]),
   ],
 });
 
@@ -48,30 +49,51 @@ Deno.test('commandsFor: one global /dl, everywhere, with link only when sharing'
   assertEquals(url?.required, true);
   assert((command?.description.length ?? 0) <= 100);
   for (const option of command?.options ?? []) assert(option.description.length <= 100);
+
+  // A number Discord itself keeps in range, offered whether or not there is a store.
+  for (const canShare of [true, false]) {
+    const speed = commandsFor(canShare)[0]?.options?.find((option) => option.name === 'speed');
+    assertEquals(speed?.type, ApplicationCommandOptionTypes.Number);
+    assertEquals(speed?.required, false);
+    assertEquals([speed?.minValue, speed?.maxValue], [0.25, 4]);
+    assertEquals(speed?.description, 'How fast it plays, from 0.25 to 4 (default: 1)');
+  }
 });
 
 Deno.test('parseRequest', async (t) => {
   const cases: readonly [string, CommandData, boolean, ReturnType<typeof parseRequest>][] = [
     ['defaults to link when sharing', dl('https://x.com/a'), true, {
       ok: true,
-      request: { url: 'https://x.com/a', mode: 'link' },
+      request: { url: 'https://x.com/a', mode: 'link', speed: 1 },
     }],
     ['defaults to file without sharing', dl('https://x.com/a'), false, {
       ok: true,
-      request: { url: 'https://x.com/a', mode: 'file' },
+      request: { url: 'https://x.com/a', mode: 'file', speed: 1 },
     }],
     ['explicit gif, url trimmed', dl('  http://x.com/a  ', 'gif'), true, {
       ok: true,
-      request: { url: 'http://x.com/a', mode: 'gif' },
+      request: { url: 'http://x.com/a', mode: 'gif', speed: 1 },
     }],
     ['explicit file with sharing', dl('https://x.com/a', 'file'), true, {
       ok: true,
-      request: { url: 'https://x.com/a', mode: 'file' },
+      request: { url: 'https://x.com/a', mode: 'file', speed: 1 },
     }],
     // One spelling goes downstream: no line breaks for the log, no fragment for yt-dlp.
     ['normalised', dl('HTTPS://X.com/a\nb?q=1#frag'), true, {
       ok: true,
-      request: { url: 'https://x.com/ab?q=1', mode: 'link' },
+      request: { url: 'https://x.com/ab?q=1', mode: 'link', speed: 1 },
+    }],
+    ['twice as fast', dl('https://x.com/a', undefined, 2), true, {
+      ok: true,
+      request: { url: 'https://x.com/a', mode: 'link', speed: 2 },
+    }],
+    ['a slow gif', dl('https://x.com/a', 'gif', 0.5), true, {
+      ok: true,
+      request: { url: 'https://x.com/a', mode: 'gif', speed: 0.5 },
+    }],
+    ['a fast file, kept to the hundredth', dl('https://x.com/a', 'file', 1.3333), false, {
+      ok: true,
+      request: { url: 'https://x.com/a', mode: 'file', speed: 1.33 },
     }],
   ];
   for (const [name, data, canShare, expected] of cases) {
@@ -86,6 +108,11 @@ Deno.test('parseRequest', async (t) => {
     ['a machine on this network', dl('http://localhost:8787/a'), true, 'not a web link'],
     ['link without sharing', dl('https://x.com/a', 'link'), false, 'Link sharing is not set up'],
     ['unknown mode', dl('https://x.com/a', 'mp3'), true, 'Unknown option'],
+    // Discord checks the range itself, but a client with an old definition of the command may not.
+    ['too fast', dl('https://x.com/a', 'link', 8), true, 'a number from 0.25 to 4'],
+    ['too slow', dl('https://x.com/a', 'gif', 0.1), true, 'a number from 0.25 to 4'],
+    ['stopped', dl('https://x.com/a', 'file', 0), true, 'a number from 0.25 to 4'],
+    ['a speed in words', dl('https://x.com/a', 'link', 'fast'), true, 'a number from 0.25 to 4'],
   ];
   for (const [name, data, canShare, expected] of rejected) {
     await t.step(name, () => {
@@ -323,7 +350,7 @@ Deno.test('answerDl: a file is made to fit what Discord takes where it was asked
       ...fakeMedia(5),
       video: (info, dir, budget) => {
         budgets.push(budget);
-        return fakeMedia(5).video(info, dir, budget);
+        return fakeMedia(5).video(info, dir, budget, 1);
       },
     };
     await answerDl(
@@ -485,4 +512,81 @@ Deno.test('startRetrying: a refusal is final at once, and giving up rejects with
   attempts = 0;
   await assertRejects(() => startRetrying(failing(503), log, QUICK), Error, 'status 503');
   assertEquals(attempts, 4);
+});
+
+Deno.test('answerDl: the speed asked for reaches whatever makes the video or the GIF', async () => {
+  type Made = readonly [what: string, speed: number];
+  const cases: ReadonlyArray<readonly [string, CommandData, boolean, Made]> = [
+    ['a link', dl('https://x.com/a', 'link', 2), true, ['share.video', 2]],
+    ['a link at the usual speed', dl('https://x.com/a'), true, ['share.video', 1]],
+    ['a gif link', dl('https://x.com/a', 'gif', 0.5), true, ['share.gif', 0.5]],
+    ['a file', dl('https://x.com/a', 'file', 1.5), true, ['media.video', 1.5]],
+    ['a file without a store', dl('https://x.com/a', undefined, 4), false, ['media.video', 4]],
+    ['an attached gif', dl('https://x.com/a', 'gif', 0.25), false, ['media.gif', 0.25]],
+  ];
+
+  for (const [name, data, canShare, expected] of cases) {
+    const recorded = fresh();
+    const made: Made[] = [];
+    const media: Media = {
+      ...fakeMedia(5),
+      video: (info, dir, budget, speed) => {
+        made.push(['media.video', speed]);
+        return fakeMedia(5).video(info, dir, budget, speed);
+      },
+      gif: async (info, dir, speed) => {
+        made.push(['media.gif', speed]);
+        const path = join(dir, `${info.extractor}-${info.id}.avif`);
+        await Deno.writeFile(path, new Uint8Array(3));
+        return { path, bytes: 3 };
+      },
+    };
+    const share: Share = {
+      video: (url, speed) => {
+        made.push(['share.video', speed]);
+        return fakeShare.video(url, speed);
+      },
+      gif: (url, speed) => {
+        made.push(['share.gif', speed]);
+        return fakeShare.gif(url, speed);
+      },
+    };
+
+    await answerDl(
+      deps(recorded, media, canShare ? share : undefined),
+      fakeResponder(recorded),
+      data,
+    );
+    assertEquals(made, [expected], name);
+    assertEquals(recorded.calls, ['defer', 'edit'], name);
+    assertEquals(recorded.errors, [], name);
+  }
+});
+
+Deno.test('answerDl: a speed out of range is answered privately without downloading', async () => {
+  const recorded = fresh();
+  const media: Media = { ...fakeMedia(1), probe: () => Promise.reject(new Error('not asked')) };
+  await answerDl(
+    deps(recorded, media, fakeShare),
+    fakeResponder(recorded),
+    dl('https://x.com/a', 'link', 9),
+  );
+  assertEquals(recorded.calls, ['private: The speed has to be a number from 0.25 to 4.']);
+  assertEquals(recorded.errors, []);
+});
+
+Deno.test('answerDl: the log says what speed was asked for, and nothing of the usual one', async () => {
+  const lines: string[] = [];
+  const logged = (recorded: Recorded): BotDeps => ({
+    ...deps(recorded, fakeMedia(1), fakeShare),
+    log: { info: (message) => void lines.push(message), warn: () => {}, error: () => {} },
+  });
+  for (const speed of [undefined, 2]) {
+    const recorded = fresh();
+    await answerDl(logged(recorded), fakeResponder(recorded), dl('https://x.com/a', 'gif', speed));
+  }
+  assertEquals(lines.map((line) => line.replace(/: ok in .*$/, '')), [
+    '/dl gif https://x.com/a',
+    '/dl gif at 2x https://x.com/a',
+  ]);
 });

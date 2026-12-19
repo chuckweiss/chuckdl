@@ -5,6 +5,7 @@
  */
 
 import { megabytes } from './format.ts';
+import { atSpeed, NORMAL_SPEED } from './speed.ts';
 import type { Budget } from './types.ts';
 
 /**
@@ -133,27 +134,34 @@ const howLong = (seconds: number): string =>
   seconds < 3600 ? `${(seconds / 60).toFixed(1)} minutes` : `${(seconds / 3600).toFixed(1)} hours`;
 
 /**
- * Pure. What an encode of `seconds` of video may spend to fit `budget`, where `audio` is the
- * bitrate its sound would take if left alone (zero without sound).
+ * Pure. What an encode of `seconds` of video, played at `speed`, may spend to fit `budget`,
+ * where `audio` is the bitrate its sound would take if left alone (zero without sound).
  *
  * It aims for the size the budget aims for. A longer video gets a smaller picture rather
  * than a starved 720p, then smaller sound. One too long even for the smallest of both is
  * made that small anyway, as long as it stays under the budget's limit: from a link it plays,
  * after a wait. Past that there is nothing to post, so it throws.
  */
-export const fitEncode = (seconds: number, audio: number, budget: Budget): Fit => {
-  const total = bitrateFor(budget.aimBytes * (1 - ENCODE_HEADROOM), seconds) - CONTAINER_BITRATE;
+export const fitEncode = (
+  seconds: number,
+  audio: number,
+  budget: Budget,
+  speed: number = NORMAL_SPEED,
+): Fit => {
+  // What has to fit is the length it plays for: half of it at twice the speed.
+  const played = seconds / speed;
+  const total = bitrateFor(budget.aimBytes * (1 - ENCODE_HEADROOM), played) - CONTAINER_BITRATE;
   const rung = LADDER.find(({ floor }) => total >= floor);
   if (rung) return split(rung.shortSide, total, audio);
 
   const smallest = LADDER.at(-1) ?? { shortSide: 240, floor: 128_000 };
   const longest = budget.maxBytes * (1 - ENCODE_HEADROOM) * 8 /
     (smallest.floor + CONTAINER_BITRATE);
-  if (seconds <= longest) return split(smallest.shortSide, smallest.floor, audio);
+  if (played <= longest) return split(smallest.shortSide, smallest.floor, audio);
   throw new Error(
-    `This video is ${howLong(seconds)} long. Discord ${budget.rule}, which at the smallest ` +
-      `size worth watching is about ${howLong(longest)}. A shorter video, or a part of this ` +
-      `one, will work.`,
+    `This video is ${howLong(played)} long${atSpeed(speed)}. Discord ${budget.rule}, which ` +
+      `at the smallest size worth watching is about ${howLong(longest)}. A shorter video, or ` +
+      `a part of this one, will work.`,
   );
 };
 
@@ -168,12 +176,16 @@ export const checkFits = (bytes: number, budget: Budget): void => {
 
 /**
  * Pure. What a download of `seconds` of video may weigh and still be kept as it is within
- * `budget`, and the resolution to fetch when it will be encoded anyway. Throws like
- * `fitEncode` when the video is too long to post at all, which is then known before anything
- * is downloaded.
+ * `budget`, and the resolution to fetch when it will be encoded anyway, as one played at
+ * `speed` always is. Throws like `fitEncode` when the video is too long to post at all, which
+ * is then known before anything is downloaded.
  */
-export const downloadLimits = (seconds: number | undefined, budget: Budget): DownloadLimits => {
-  const length = seconds ?? 0;
+export const downloadLimits = (
+  seconds: number | undefined,
+  budget: Budget,
+  speed: number = NORMAL_SPEED,
+): DownloadLimits => {
+  const length = (seconds ?? 0) / speed;
   const totalBytes = Math.floor(budget.aimBytes * (1 - DOWNLOAD_HEADROOM));
   const audioBytes = Math.ceil(ASSUMED_AUDIO_BITRATE * length / 8);
   const limit = (bytes: number): SizeLimit =>
@@ -181,6 +193,6 @@ export const downloadLimits = (seconds: number | undefined, budget: Budget): Dow
   return {
     video: limit(Math.max(0, totalBytes - audioBytes)),
     total: limit(totalBytes),
-    shortSide: fitEncode(length, ASSUMED_AUDIO_BITRATE, budget).shortSide,
+    shortSide: fitEncode(seconds ?? 0, ASSUMED_AUDIO_BITRATE, budget, speed).shortSide,
   };
 };

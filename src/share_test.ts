@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
 import { delay } from '@std/async';
 import { LINK_BUDGET } from './budget.ts';
-import { createShare, gifKey, isOwn, videoKeys } from './share.ts';
+import { createShare, gifKey, isOwn, titleAt, videoKeys } from './share.ts';
 import type {
   Budget,
   Logger,
@@ -153,15 +153,15 @@ Deno.test('share: gif stores the animation as image/avif and links to the file i
   const { media, calls: mediaCalls } = fakeMedia();
   const watched: Media = {
     ...media,
-    gif: (asked, dir) => {
+    gif: (asked, dir, speed) => {
       seenDir = dir;
-      return media.gif(asked, dir);
+      return media.gif(asked, dir, speed);
     },
   };
   const { store, calls, uploads } = fakeStore();
   const { log, of } = recordingLog();
 
-  assertEquals(await shareOf(watched, store, log).gif(info.url), GIF_PUBLISHED);
+  assertEquals(await shareOf(watched, store, log).gif(info.url, 1), GIF_PUBLISHED);
   assertEquals(mediaCalls, [`probe ${info.url}`, `gif ${info.url}`]);
   assertEquals(calls, [`has ${GIF}`, 'list', `put ${GIF} as image/avif`]);
   assertEquals(uploads.get(GIF), { path: `${seenDir}/v.avif`, contentType: 'image/avif' });
@@ -176,7 +176,7 @@ Deno.test('share: gif skips the download when the animation is stored', async ()
   const { media, calls: mediaCalls } = fakeMedia();
   const { store, calls } = fakeStore([GIF]);
 
-  assertEquals(await shareOf(media, store).gif(info.url), GIF_PUBLISHED);
+  assertEquals(await shareOf(media, store).gif(info.url, 1), GIF_PUBLISHED);
   assertEquals(calls, [`has ${GIF}`]);
   assertEquals(mediaCalls, [`probe ${info.url}`]);
 });
@@ -186,8 +186,8 @@ Deno.test('share: a video and its animation are stored apart, and neither stands
   const { store } = fakeStore([PAGE, VIDEO, POSTER]);
   const share = shareOf(media, store);
 
-  assertEquals(await share.gif(info.url), GIF_PUBLISHED);
-  assertEquals(await share.video(info.url), PUBLISHED);
+  assertEquals(await share.gif(info.url, 1), GIF_PUBLISHED);
+  assertEquals(await share.video(info.url, 1), PUBLISHED);
   assertEquals(mediaCalls, [`probe ${info.url}`, `gif ${info.url}`, `probe ${info.url}`]);
 });
 
@@ -201,8 +201,8 @@ Deno.test('share: a failed gif rejects with its own reason and is logged once', 
     log,
   );
 
-  await assertRejects(() => share.gif(info.url), Error, 'The clip is 12:00 long');
-  await assertRejects(() => share.gif(info.url), Error, 'The clip is 12:00 long'); // remembered
+  await assertRejects(() => share.gif(info.url, 1), Error, 'The clip is 12:00 long');
+  await assertRejects(() => share.gif(info.url, 1), Error, 'The clip is 12:00 long'); // remembered
   assertEquals(calls, [`has ${GIF}`]);
   assertEquals(of('error').map(([, message]) => message), [
     `publishing ${GIF} from ${info.url} failed`,
@@ -213,7 +213,7 @@ Deno.test('share: video skips the download when the page and its video exist', a
   const { media, calls: mediaCalls } = fakeMedia();
   const { store, calls } = fakeStore([PAGE, VIDEO]);
 
-  assertEquals(await shareOf(media, store).video(info.url), PUBLISHED);
+  assertEquals(await shareOf(media, store).video(info.url, 1), PUBLISHED);
   assertEquals(calls, [`has ${PAGE}`, `has ${VIDEO}`]);
   assertEquals(mediaCalls, [`probe ${info.url}`]);
 });
@@ -222,7 +222,7 @@ Deno.test('share: a page whose video has expired is done again', async () => {
   const { media, calls: mediaCalls } = fakeMedia();
   const { store, calls } = fakeStore([PAGE, POSTER]);
 
-  assertEquals(await shareOf(media, store).video(info.url), PUBLISHED);
+  assertEquals(await shareOf(media, store).video(info.url, 1), PUBLISHED);
   assertEquals(mediaCalls, [`probe ${info.url}`, `video ${info.url}`, 'poster /v.mp4']);
   assertEquals(calls.filter((call) => call.startsWith('put')).length, 3);
 });
@@ -231,7 +231,7 @@ Deno.test('share: a video without its page is an upload that stopped halfway, an
   const { media, calls: mediaCalls } = fakeMedia();
   const { store, calls } = fakeStore([VIDEO, POSTER]);
 
-  assertEquals(await shareOf(media, store).video(info.url), PUBLISHED);
+  assertEquals(await shareOf(media, store).video(info.url, 1), PUBLISHED);
   assertEquals(mediaCalls, [`probe ${info.url}`, `video ${info.url}`, 'poster /v.mp4']);
   assertEquals(calls.at(-1), `put ${PAGE} as text/html; charset=utf-8`);
 });
@@ -245,7 +245,7 @@ Deno.test('share: video downloads into a temp dir and stores the video, the post
   const { store, calls, uploads } = fakeStore();
   const { log, of } = recordingLog();
 
-  assertEquals(await shareOf(media, store, log).video(info.url), PUBLISHED);
+  assertEquals(await shareOf(media, store, log).video(info.url, 1), PUBLISHED);
   assertEquals(calls, [
     `has ${PAGE}`,
     'list',
@@ -281,12 +281,12 @@ Deno.test('share: the video is asked for at the size Discord plays from a link',
   const { media } = fakeMedia();
   const sized: Media = {
     ...media,
-    video: (asked, dir, budget) => {
+    video: (asked, dir, budget, speed) => {
       budgets.push(budget);
-      return media.video(asked, dir, budget);
+      return media.video(asked, dir, budget, speed);
     },
   };
-  assertEquals(await shareOf(sized, fakeStore().store).video(info.url), PUBLISHED);
+  assertEquals(await shareOf(sized, fakeStore().store).video(info.url, 1), PUBLISHED);
   assertEquals(budgets, [LINK_BUDGET]);
 });
 
@@ -295,7 +295,7 @@ Deno.test('share: a video that does not fit is not stored', async () => {
   const { store, calls } = fakeStore();
   const share = shareOf(fakeMedia(() => Promise.reject(tooBig)).media, store);
 
-  await assertRejects(() => share.video(info.url), Error, tooBig.message);
+  await assertRejects(() => share.video(info.url, 1), Error, tooBig.message);
   assertEquals(calls, [`has ${PAGE}`]);
 });
 
@@ -308,9 +308,9 @@ Deno.test('share: concurrent publishes share one download, and each gets its own
   const { store, calls } = fakeStore();
   const share = shareOf(media, store);
 
-  const first = share.video(info.url);
+  const first = share.video(info.url, 1);
   // The same video under another address: the key is what the site says it is.
-  const second = share.video('https://youtu.be/abc');
+  const second = share.video('https://youtu.be/abc', 1);
   gate.resolve();
   assertEquals(await Promise.all([first, second]), [PUBLISHED, PUBLISHED]);
   assertEquals(mediaCalls.filter((call) => call.startsWith('video')), [`video ${info.url}`]);
@@ -322,8 +322,8 @@ Deno.test('share: a failed publish rejects for its waiters and is logged once', 
   const { log, of } = recordingLog();
   const share = shareOf(media, fakeStore().store, log);
 
-  await assertRejects(() => share.video(info.url), Error, 'yt-dlp exploded');
-  await assertRejects(() => share.video(info.url), Error, 'yt-dlp exploded'); // remembered
+  await assertRejects(() => share.video(info.url, 1), Error, 'yt-dlp exploded');
+  await assertRejects(() => share.video(info.url, 1), Error, 'yt-dlp exploded'); // remembered
   assertEquals(of('error').map(([, message]) => message), [
     `publishing ${PAGE} from ${info.url} failed`,
   ]);
@@ -337,7 +337,7 @@ Deno.test('share: a probe that fails is the caller\u2019s to report, and nothing
     store,
   );
 
-  await assertRejects(() => share.video(info.url), Error, 'no such video');
+  await assertRejects(() => share.video(info.url, 1), Error, 'no such video');
   assertEquals(calls, []);
 });
 
@@ -359,7 +359,7 @@ Deno.test('share: a store failure is reported as that and nothing more, with the
     await t.step(name, async () => {
       const store = { ...fakeStore([full]).store, ...failing };
       const share = shareOf(fakeMedia().media, store, recordingLog().log, 1_000_000);
-      const error = await assertRejects(() => share.video(info.url), Error);
+      const error = await assertRejects(() => share.video(info.url, 1), Error);
       assertEquals(error.message, 'Storage is unavailable');
       assertEquals(error.cause, broken);
     });
@@ -392,7 +392,7 @@ Deno.test('share: the oldest publish makes way when a new one would not fit', as
 
   // 910 kB held and about 151 kB to come: the old video goes, the newer GIF and the file
   // that is not the bot's stay.
-  assertEquals(await share.video(info.url), PUBLISHED);
+  assertEquals(await share.video(info.url, 1), PUBLISHED);
   assertEquals(calls, [
     `has ${PAGE}`,
     'list',
@@ -414,7 +414,11 @@ Deno.test('share: nothing is stored when there is no room to make', async () => 
   const { store, calls } = fakeStore([{ key: 'backup.zip', bytes: 990_000, storedAt: 0 }]);
   const share = shareOf(fakeMedia(videoOf(150_000)).media, store, recordingLog().log, 1_000_000);
 
-  const error = await assertRejects(() => share.video(info.url), Error, 'Storage is unavailable');
+  const error = await assertRejects(
+    () => share.video(info.url, 1),
+    Error,
+    'Storage is unavailable',
+  );
   assert(error.cause instanceof Error);
   assertStringIncludes(error.cause.message, 'No room for 0.2 MB within 1.0 MB');
   assertEquals(calls, [`has ${PAGE}`, 'list']);
@@ -446,8 +450,8 @@ Deno.test('share: uploads take turns, so each measures the store after the one b
   // Either fits beside the old video and both together do not. Measured at the same moment,
   // each would find room and the store would end up over its limit.
   const both = Promise.all([
-    share.video('https://x.example/a'),
-    share.video('https://x.example/b'),
+    share.video('https://x.example/a', 1),
+    share.video('https://x.example/b', 1),
   ]);
   await delay(50);
   assertEquals(calls.filter((call) => call === 'list').length, 1);
@@ -456,4 +460,88 @@ Deno.test('share: uploads take turns, so each measures the store after the one b
   assertEquals(calls.filter((call) => call.startsWith('remove')), ['remove video/old-1.mp4']);
   assertEquals(keys().includes('video/old-1.mp4'), false);
   assertEquals(keys().filter((key) => key.endsWith('.mp4')).length, 2);
+});
+
+Deno.test('videoKeys, gifKey and titleAt: another speed is another video, in a folder named for it', () => {
+  const source = { extractor: 'youtube', id: 'abc' };
+  const cases: ReadonlyArray<readonly [number, string, string, string]> = [
+    [1, 'video/youtube-abc', 'gif/youtube-abc.avif', 'A video'],
+    [2, 'video/2x/youtube-abc', 'gif/2x/youtube-abc.avif', 'A video (2x)'],
+    [0.5, 'video/0.5x/youtube-abc', 'gif/0.5x/youtube-abc.avif', 'A video (0.5x)'],
+    [1.25, 'video/1.25x/youtube-abc', 'gif/1.25x/youtube-abc.avif', 'A video (1.25x)'],
+  ];
+  for (const [speed, page, gif, title] of cases) {
+    assertEquals(videoKeys(source, speed), { page, video: `${page}.mp4`, poster: `${page}.jpg` });
+    assertEquals(gifKey(source, speed), gif);
+    assertEquals(titleAt('A video', speed), title);
+    // Whatever the speed, it is the bot's own and may be removed to make room.
+    for (const key of [page, `${page}.mp4`, `${page}.jpg`, gif]) assert(isOwn(key), key);
+  }
+});
+
+Deno.test('share: a video at another speed is made at that speed and stored apart from the one already there', async () => {
+  const { media, calls: mediaCalls } = fakeMedia();
+  const speeds: number[] = [];
+  const watched: Media = {
+    ...media,
+    video: (asked, dir, budget, speed) => {
+      speeds.push(speed);
+      return media.video(asked, dir, budget, speed);
+    },
+  };
+  // The video as it was made is in the store, and is not what was asked for.
+  const { store, calls, uploads } = fakeStore([PAGE, VIDEO, POSTER]);
+  const share = shareOf(watched, store);
+
+  const fast = 'video/2x/youtube-abc';
+  assertEquals(await share.video(info.url, 2), {
+    title: 'A video (2x)',
+    url: `https://v.example.com/${fast}`,
+  });
+  assertEquals(speeds, [2]);
+  assertEquals(mediaCalls, [`probe ${info.url}`, `video ${info.url}`, 'poster /v.mp4']);
+  assertEquals(calls.filter((call) => call.startsWith('put')), [
+    `put ${fast}.mp4 as video/mp4`,
+    `put ${fast}.jpg as image/jpeg`,
+    `put ${fast} as text/html; charset=utf-8`,
+  ]);
+  // The page is about the fast one: its title says so, and it plays the fast file.
+  const page = uploads.get(fast);
+  assert(page && 'text' in page);
+  assertStringIncludes(page.text, '<title>A video (2x)</title>');
+  assertStringIncludes(
+    page.text,
+    `<meta property="og:video" content="https://v.example.com/${fast}.mp4">`,
+  );
+
+  // Asked for again, neither is made again.
+  assertEquals(await share.video(info.url, 2), {
+    title: 'A video (2x)',
+    url: `https://v.example.com/${fast}`,
+  });
+  assertEquals(await share.video(info.url, 1), PUBLISHED);
+  assertEquals(speeds, [2]);
+});
+
+Deno.test('share: a GIF at another speed is made at that speed and stored under it', async () => {
+  const { media } = fakeMedia();
+  const speeds: number[] = [];
+  const watched: Media = {
+    ...media,
+    gif: (asked, dir, speed) => {
+      speeds.push(speed);
+      return media.gif(asked, dir, speed);
+    },
+  };
+  const { store, keys } = fakeStore([GIF]);
+  const share = shareOf(watched, store);
+
+  const slow = 'gif/0.5x/youtube-abc.avif';
+  assertEquals(await share.gif(info.url, 0.5), {
+    title: 'A video (0.5x)',
+    url: `https://v.example.com/${slow}`,
+  });
+  assertEquals(await share.gif(info.url, 1), GIF_PUBLISHED);
+  assertEquals(speeds, [0.5]);
+  assertEquals(keys(), [GIF, slow]);
 });

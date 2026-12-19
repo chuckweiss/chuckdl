@@ -5,6 +5,7 @@ import { ASSUMED_AUDIO_BITRATE, type Fit, fitEncode } from './budget.ts';
 import { MINUTE } from './format.ts';
 import { isRecord, positive, text } from './narrow.ts';
 import { run } from './process.ts';
+import { atSpeed, NORMAL_SPEED } from './speed.ts';
 
 const FFMPEG = 'ffmpeg';
 const FFPROBE = 'ffprobe';
@@ -135,12 +136,21 @@ export type VideoPlan =
     maxBitrate: number;
     /** Present only when the picture has to change size. */
     scale?: Size;
+    /** Present only when the video plays at another speed than it was made at. */
+    retime?: Retime;
   }>;
+
+/**
+ * A change of speed, and the frame rate the result has. A file that does not say how fast its
+ * frames go by states none, and its frames are all kept, however close together they land.
+ */
+export type Retime = Readonly<{ speed: number; frameRate?: FrameRate }>;
 
 export type AudioPlan =
   | Readonly<{ kind: 'none' }>
   | Readonly<{ kind: 'copy' }>
-  | Readonly<{ kind: 'encode'; bitrate: number }>;
+  /** `tempo` is present only when the sound plays at another speed than it was made at. */
+  | Readonly<{ kind: 'encode'; bitrate: number; tempo?: number }>;
 
 /** What one ffmpeg pass does to each stream. */
 export type EncodePlan = Readonly<{
@@ -165,6 +175,13 @@ export const lowestTerms = (numerator: number, denominator: number): FrameRate =
   const divisor = gcd(numerator, denominator);
   return { numerator: numerator / divisor, denominator: denominator / divisor };
 };
+
+/**
+ * Pure. The rate at which the frames of a video go by once it plays at `speed`: twice the
+ * speed shows twice as many of them a second. Exact, because a speed is kept to the hundredth.
+ */
+export const retimed = (rate: FrameRate, speed: number): FrameRate =>
+  lowestTerms(rate.numerator * Math.round(speed * 100), rate.denominator * 100);
 
 /** Pure. ffprobe's `avg_frame_rate` or `r_frame_rate` (`30000/1001`), or nothing when it is `0/0` or junk. */
 export const parseFrameRate = (value: unknown): FrameRate | undefined => {
@@ -295,17 +312,34 @@ const keptCodec = (video: NonNullable<MediaProbe['video']>): Codec | undefined =
   return undefined;
 };
 
+/**
+ * What re-timing `video` to `speed` comes to. Sped up, it keeps the frame rate it had and
+ * loses the frames in between: the rate it would otherwise have (120 fps from 30 at 4x) costs
+ * bits nobody sees. Slowed down, every frame is kept and shown for longer, since there is
+ * nothing to put between them.
+ */
+const retimeOf = (video: NonNullable<MediaProbe['video']>, speed: number): Retime => {
+  if (!video.frameRate) return { speed };
+  return {
+    speed,
+    frameRate: speed < NORMAL_SPEED ? retimed(video.frameRate, speed) : video.frameRate,
+  };
+};
+
 const encodeVideo = (
   video: NonNullable<MediaProbe['video']>,
   codec: Codec,
   fit: Fit,
+  speed: number,
 ): VideoPlan => {
   const { cq, maxBitrate } = TARGET[codec];
   const size = fitSize(video, fit.shortSide);
   const resized = size.width !== video.width || size.height !== video.height;
   // Never more than the source spent: at cq 32 a detailed 1.5 Mbit/s h264 short came out
-  // as 1.6 Mbit/s of h265, bigger than the file it was made from.
-  const wanted = Math.max(MIN_MAX_BITRATE, Math.min(maxBitrate, video.bitrate ?? maxBitrate));
+  // as 1.6 Mbit/s of h265, bigger than the file it was made from. At another speed those
+  // bits are spent over the length it plays for: twice as many a second at twice the speed.
+  const spent = video.bitrate === undefined ? maxBitrate : Math.floor(video.bitrate * speed);
+  const wanted = Math.max(MIN_MAX_BITRATE, Math.min(maxBitrate, spent));
   return {
     kind: 'encode',
     codec,
@@ -313,15 +347,21 @@ const encodeVideo = (
     // The fit has the last word: it is what keeps a long video inside its budget.
     maxBitrate: Math.min(wanted, fit.videoBitrate),
     ...(resized ? { scale: size } : {}),
+    ...(speed === NORMAL_SPEED ? {} : { retime: retimeOf(video, speed) }),
   };
 };
 
+/** The part of an audio plan that says how fast the sound plays: nothing, at the speed it was made. */
+const tempoOf = (speed: number): Readonly<{ tempo?: number }> =>
+  speed === NORMAL_SPEED ? {} : { tempo: speed };
+
 /** What happens to the sound when nothing forces it smaller. */
-const planAudio = (audio: MediaProbe['audio']): AudioPlan => {
+const planAudio = (audio: MediaProbe['audio'], speed: number): AudioPlan => {
   if (!audio) return { kind: 'none' };
-  return KEPT_AUDIO.includes(audio.codec)
+  // Sound at another speed is made again, whatever it came as.
+  return KEPT_AUDIO.includes(audio.codec) && speed === NORMAL_SPEED
     ? { kind: 'copy' }
-    : { kind: 'encode', bitrate: AUDIO_BITRATE };
+    : { kind: 'encode', bitrate: AUDIO_BITRATE, ...tempoOf(speed) };
 };
 
 /** Bits per second `plan` spends on sound. */
@@ -332,43 +372,84 @@ const audioBitrate = (plan: AudioPlan, audio: MediaProbe['audio']): number => {
 
 /**
  * Pure. Decides what one ffmpeg pass has to do to the download `probe` describes so that
- * the result fits `budget`.
+ * the result plays at `speed` and fits `budget`.
  *
  * The aim is to not encode at all. Video that is already H.264 or H.265 in 8-bit 4:2:0 is
  * kept as it is when the download is no bigger than the budget aims for, and so is AAC or
  * Opus audio. Anything else is encoded to `codec`, sized by its length so that the result
  * fits: 720p at most, and less for a video too long for 720p to look like anything.
  * Throws when the video is too long to fit at any size.
+ *
+ * At another speed nothing can be kept: every frame gets a new time and the sound is
+ * stretched, so both are encoded, and the length that has to fit is the one it plays for.
  */
-export const planEncode = (probe: MediaProbe, codec: Codec, budget: Budget): EncodePlan => {
+export const planEncode = (
+  probe: MediaProbe,
+  codec: Codec,
+  budget: Budget,
+  speed: number = NORMAL_SPEED,
+): EncodePlan => {
   if (!probe.video) throw new Error('The download has no video stream');
   const videoStream = probe.video.index;
-  const audio = planAudio(probe.audio);
+  const audio = planAudio(probe.audio, speed);
 
   const kept = keptCodec(probe.video);
-  if (kept !== undefined && probe.bytes <= budget.aimBytes) {
+  if (speed === NORMAL_SPEED && kept !== undefined && probe.bytes <= budget.aimBytes) {
     return { videoStream, video: { kind: 'copy', codec: kept }, audio };
   }
 
   const wanted = audioBitrate(audio, probe.audio);
-  const fit = fitEncode(probe.durationSeconds, wanted, budget);
+  const fit = fitEncode(probe.durationSeconds, wanted, budget, speed);
   return {
     videoStream,
-    video: encodeVideo(probe.video, codec, fit),
-    audio: fit.audioBitrate < wanted ? { kind: 'encode', bitrate: fit.audioBitrate } : audio,
+    video: encodeVideo(probe.video, codec, fit, speed),
+    audio: fit.audioBitrate < wanted
+      ? { kind: 'encode', bitrate: fit.audioBitrate, ...tempoOf(speed) }
+      : audio,
   };
 };
 
 /** Apple devices refuse HEVC in mp4 unless it is tagged `hvc1`; ffmpeg's default is `hev1`. */
 const tagArgs = (codec: Codec): string[] => codec === 'h265' ? ['-tag:v', 'hvc1'] : [];
 
+/** A frame rate the way ffmpeg's filters and a line of log both take it: `30`, `30000/1001`. */
+export const rateText = (frameRate: FrameRate): string =>
+  frameRate.denominator === 1
+    ? String(frameRate.numerator)
+    : `${frameRate.numerator}/${frameRate.denominator}`;
+
+/**
+ * Pure. The filters that give every frame its new time and then settle the frame rate, which
+ * is what drops the frames a sped-up video has no room for. First in the chain, so that a
+ * frame that is dropped is never scaled.
+ */
+export const retimeFilters = ({ speed, frameRate }: Retime): string[] => [
+  `setpts=PTS/${speed}`,
+  ...(frameRate ? [`fps=${rateText(frameRate)}`] : []),
+];
+
+/**
+ * Pure. The `atempo` filters that play sound at `speed` at the pitch it had. One of them
+ * goes no slower than half speed, and ffmpeg's documentation says that past double it skips
+ * samples instead of blending them, so a bigger change is made of several in a row.
+ */
+export const tempoFilter = (speed: number): string => {
+  const steps = (rest: number): number[] => {
+    if (rest > 2) return [2, ...steps(rest / 2)];
+    if (rest < 0.5) return [0.5, ...steps(rest * 2)];
+    return [rest];
+  };
+  return steps(speed).map((step) => `atempo=${step}`).join(',');
+};
+
 const videoArgs = (plan: VideoPlan): string[] => {
   if (plan.kind === 'copy') return ['-c:v', 'copy', ...tagArgs(plan.codec)];
   // Bilinear: 6% faster than lanczos from 4K, and sharpness is not what this encode is for.
   const scale = plan.scale ? [`scale=${plan.scale.width}:${plan.scale.height}:flags=bilinear`] : [];
+  const retime = plan.retime ? retimeFilters(plan.retime) : [];
   return [
     '-vf',
-    [...scale, ENCODER_INPUT_FORMAT].join(','),
+    [...retime, ...scale, ENCODER_INPUT_FORMAT].join(','),
     '-c:v',
     ENCODER[plan.codec],
     '-preset',
@@ -393,8 +474,9 @@ const videoArgs = (plan: VideoPlan): string[] => {
 const audioArgs = (plan: AudioPlan): string[] => {
   if (plan.kind === 'none') return ['-an'];
   if (plan.kind === 'copy') return ['-map', '0:a:0', '-c:a', 'copy'];
+  const tempo = plan.tempo === undefined ? [] : ['-af', tempoFilter(plan.tempo)];
   // ffmpeg's `aac` encoder is AAC-LC. Two channels, because 5.1 costs bits nobody hears in Discord.
-  return ['-map', '0:a:0', '-c:a', 'aac', '-b:a', String(plan.bitrate), '-ac', '2'];
+  return ['-map', '0:a:0', ...tempo, '-c:a', 'aac', '-b:a', String(plan.bitrate), '-ac', '2'];
 };
 
 /** Pure. One ffmpeg pass from `input` to a faststart mp4 at `output`. */
@@ -447,6 +529,10 @@ export const posterArgs = (input: string, output: string, durationSeconds: numbe
   output,
 ];
 
+/** A change of speed as a few words of log: `at 2x and 30 fps`. */
+const describeRetime = ({ speed, frameRate }: Retime): string =>
+  `${atSpeed(speed).trim()}${frameRate ? ` and ${rateText(frameRate)} fps` : ''}`;
+
 /** Pure. A plan as one line of log. */
 export const describePlan = (plan: EncodePlan): string => {
   const kbit = (bitrate: number): string => `${Math.round(bitrate / 1000)}k`;
@@ -456,6 +542,7 @@ export const describePlan = (plan: EncodePlan): string => {
     `cq ${video.cq}`,
     `max ${kbit(video.maxBitrate)}`,
     ...(video.scale ? [`scaled to ${video.scale.width}x${video.scale.height}`] : []),
+    ...(video.retime ? [describeRetime(video.retime)] : []),
   ].join(' ');
   const audioPart = audio.kind === 'encode' ? `aac ${kbit(audio.bitrate)}` : audio.kind;
   return `video: ${videoPart}, audio: ${audioPart}`;

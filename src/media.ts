@@ -2,7 +2,14 @@
 
 import { basename, extname, join } from '@std/path';
 import type { Logger, Media, MediaOptions } from './types.ts';
-import { avifArgs, avifSource, checkAvifLength, describeAvifPlan, planAvif } from './avif.ts';
+import {
+  AVIF_SHORT_SIDE,
+  avifArgs,
+  avifSource,
+  checkAvifLength,
+  describeAvifPlan,
+  planAvif,
+} from './avif.ts';
 import { checkFits, downloadLimits } from './budget.ts';
 import {
   describePlan,
@@ -15,6 +22,7 @@ import {
 } from './ffmpeg.ts';
 import { megabytes, SECOND, seconds } from './format.ts';
 import { createLimiter } from './limit.ts';
+import { NORMAL_SPEED } from './speed.ts';
 import { download, probe, type Wanted } from './ytdlp.ts';
 
 /** Downloads go one level down, so the finished file can keep the download's name. */
@@ -72,12 +80,16 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
   return {
     probe: (url) => probe(url, options),
 
-    video: (info, dir, budget) =>
+    video: (info, dir, budget, speed) =>
       limit(async () => {
         // Worked out before the download: a video too long to post fails here, having cost nothing.
-        const limits = downloadLimits(info.durationSeconds, budget);
-        const source = await fetchSource(info.url, dir, { kind: 'video', limits });
-        const plan = planEncode(source.probe, options.codec, budget);
+        const limits = downloadLimits(info.durationSeconds, budget, speed);
+        // At another speed nothing is kept as it comes, so the size of the download is no concern.
+        const wanted: Wanted = speed === NORMAL_SPEED
+          ? { kind: 'video', limits }
+          : { kind: 'source', shortSide: limits.shortSide };
+        const source = await fetchSource(info.url, dir, wanted);
+        const plan = planEncode(source.probe, options.codec, budget, speed);
         log.info(
           `plan for ${basename(source.path)} within ${megabytes(budget.aimBytes)}: ` +
             describePlan(plan),
@@ -103,12 +115,15 @@ export const createMedia = (options: MediaOptions, log: Logger): Media => {
       return { path: output, bytes };
     },
 
-    gif: (info, dir) =>
+    gif: (info, dir, speed) =>
       limit(async () => {
         // Before the download, like a video's limits: a clip too long to animate costs nothing.
-        checkAvifLength(info.durationSeconds);
-        const source = await fetchSource(info.url, dir, { kind: 'gif' });
-        const plan = planAvif(avifSource(source.probe));
+        checkAvifLength(info.durationSeconds, speed);
+        const source = await fetchSource(info.url, dir, {
+          kind: 'source',
+          shortSide: AVIF_SHORT_SIDE,
+        });
+        const plan = planAvif(avifSource(source.probe, speed));
         log.info(`plan for ${basename(source.path)}: ${describeAvifPlan(plan)}`);
         const output = outputPath(dir, source.path, 'avif');
         const { bytes } = await produce(output, avifArgs(source.path, output, plan));

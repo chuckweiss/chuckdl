@@ -9,15 +9,14 @@ import { run } from './process.ts';
 const YT_DLP = 'yt-dlp';
 
 /**
- * What is being fetched, which decides the rendition worth fetching. A video is chosen to fit
- * `limits`. A GIF is short and always encoded again, so only its resolution matters.
+ * What is being fetched, which decides the rendition worth fetching. A video that may be kept
+ * as it comes is chosen to fit `limits`. Something that is encoded whatever it is (a GIF, a
+ * video at another speed) is only a source: all that matters is that it is big enough for
+ * what it becomes, `shortSide` on the smaller side, and no bigger.
  */
 export type Wanted =
   | Readonly<{ kind: 'video'; limits: DownloadLimits }>
-  | Readonly<{ kind: 'gif' }>;
-
-/** A GIF is 1080p at most, and only a short one is that big, so nothing above it is fetched for one. */
-const GIF_RESOLUTION = 1080;
+  | Readonly<{ kind: 'source'; shortSide: number }>;
 
 /**
  * H.264 or H.265 as sites spell them (`avc1.64002A`, `h264`, `hev1.1.6.L93.B0`, `hvc1`, `H.265`).
@@ -135,7 +134,7 @@ const sortOrder = (options: MediaOptions, maxResolution?: number): string =>
 export const selectionArgs = (options: MediaOptions, wanted: Wanted): string[] =>
   wanted.kind === 'video'
     ? ['-f', videoFormat(wanted.limits), '-S', sortOrder(options)]
-    : ['-S', sortOrder(options, GIF_RESOLUTION)];
+    : ['-S', sortOrder(options, wanted.shortSide)];
 
 /** One video from sites yt-dlp knows by name, with the browser's logins when configured. */
 const siteArgs = (options: MediaOptions): string[] => [

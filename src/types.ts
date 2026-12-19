@@ -69,16 +69,17 @@ export type Media = Readonly<{
   /**
    * Downloads the video into `dir` as a faststart mp4 of H.264 or H.265 that fits `budget`:
    * the site's own rendition when one is small enough, otherwise an encode sized to fit.
-   * Throws for a video too long to fit at any size.
+   * At a `speed` other than 1 it plays that many times as fast, sound included, and is
+   * always an encode. Throws for a video too long to fit at any size.
    */
-  video: (info: VideoInfo, dir: string, budget: Budget) => Promise<VideoFile>;
+  video: (info: VideoInfo, dir: string, budget: Budget, speed: number) => Promise<VideoFile>;
   /** One frame of `video` as a JPEG in `dir`, for a link preview. */
   poster: (video: VideoFile, dir: string) => Promise<MediaFile>;
   /**
-   * Downloads the video into `dir` as a silent, looping animated AVIF, as large and as smooth
-   * as Discord will animate. Throws for a clip too long to animate whole.
+   * Downloads the video into `dir` as a silent, looping animated AVIF playing at `speed`, as
+   * large and as smooth as Discord will animate. Throws for a clip too long to animate whole.
    */
-  gif: (info: VideoInfo, dir: string) => Promise<MediaFile>;
+  gif: (info: VideoInfo, dir: string, speed: number) => Promise<MediaFile>;
 }>;
 
 /** Something to store: a file on disk or a piece of text, and what it is served as. */
@@ -119,12 +120,16 @@ export type Published = Readonly<{
  */
 export type Share = Readonly<{
   /**
-   * Makes sure the video at `url`, its poster and its page are in the store. The link is the
-   * page: Discord plays the video from it, and a browser shows it with a download link.
+   * Makes sure the video at `url` playing at `speed`, its poster and its page are in the store.
+   * The link is the page: Discord plays the video from it, and a browser shows it with a
+   * download link. Each speed is stored as a video of its own.
    */
-  video: (url: string) => Promise<Published>;
-  /** Makes sure the animation of the video at `url` is in the store. The link is the AVIF itself. */
-  gif: (url: string) => Promise<Published>;
+  video: (url: string, speed: number) => Promise<Published>;
+  /**
+   * Makes sure the animation of the video at `url` playing at `speed` is in the store. The
+   * link is the AVIF itself.
+   */
+  gif: (url: string, speed: number) => Promise<Published>;
 }>;
 
 export type Logger = Readonly<{

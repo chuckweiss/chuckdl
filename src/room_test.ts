@@ -64,3 +64,23 @@ Deno.test('evictions: what the bot did not store counts, and is never removed', 
     "No room for 651.0 MB within 1000.0 MB: 350.0 MB of what the store holds is not the bot's to remove",
   );
 });
+
+Deno.test('evictions: a video at another speed is a publish of its own, whatever its folder is called', () => {
+  // The same video three times over: as it was made, at 2x, and at 1.5x, whose folder has a dot in it.
+  const shelf = stored([
+    ['video/a-1', 0, 3],
+    ['video/a-1.mp4', 100, 3],
+    ['video/a-1.jpg', 1, 3],
+    ['video/1.5x/a-1', 0, 1],
+    ['video/1.5x/a-1.mp4', 100, 1],
+    ['video/1.5x/a-1.jpg', 1, 1],
+    ['video/2x/a-1', 0, 2],
+    ['video/2x/a-1.mp4', 100, 2],
+    ['video/2x/a-1.jpg', 1, 2],
+    ['gif/0.5x/a-1.avif', 50, 4],
+  ]);
+  const oldest = ['video/1.5x/a-1', 'video/1.5x/a-1.mp4', 'video/1.5x/a-1.jpg'];
+  const next = ['video/2x/a-1', 'video/2x/a-1.mp4', 'video/2x/a-1.jpg'];
+  assertEquals(evictions(shelf, 1 * MB, 353 * MB, own), oldest);
+  assertEquals(evictions(shelf, 102 * MB, 353 * MB, own), [...oldest, ...next]);
+});

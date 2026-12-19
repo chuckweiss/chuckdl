@@ -6,7 +6,13 @@
  *   E2E_URL=https://www.youtube.com/watch?v=jNQXAC9IVRw deno test -A src/media_e2e_test.ts
  */
 
-import { assert, assertEquals, assertLess, assertLessOrEqual } from '@std/assert';
+import {
+  assert,
+  assertAlmostEquals,
+  assertEquals,
+  assertLess,
+  assertLessOrEqual,
+} from '@std/assert';
 import { basename, dirname, extname } from '@std/path';
 import type { Logger, VideoFile } from './types.ts';
 import { LINK_BUDGET, uploadBudget } from './budget.ts';
@@ -45,7 +51,10 @@ const streamFields = async (path: string, type: 'v' | 'a'): Promise<Record<strin
   const json: { streams?: Record<string, string>[] } = JSON.parse(
     await run('ffprobe', [
       ...['-v', 'error', '-select_streams', `${type}:0`],
-      ...['-show_entries', 'stream=codec_name,codec_tag_string,profile,pix_fmt,channels'],
+      ...[
+        '-show_entries',
+        'stream=codec_name,codec_tag_string,profile,pix_fmt,channels,duration',
+      ],
       ...['-of', 'json', path],
     ], { timeoutMs: 60_000 }),
   );
@@ -144,7 +153,7 @@ for (const codec of ['h265', 'h264'] as const) {
         const cwdBefore = await strays(Deno.cwd());
 
         const media = createMedia({ codec }, log);
-        const file = await media.video(await media.probe(url), dir, LINK_BUDGET);
+        const file = await media.video(await media.probe(url), dir, LINK_BUDGET, 1);
 
         await assertVideo(file, dir);
         assertEquals(await strays(Deno.cwd()), cwdBefore);
@@ -180,7 +189,7 @@ Deno.test({
       // 170 kbit/s for the whole file: too little for any rendition to be kept, and enough
       // for the smallest picture, so this is the tightest encode there is.
       const limit = Math.ceil(170_000 * info.durationSeconds / 8);
-      const file = await media.video(info, dir, uploadBudget(limit));
+      const file = await media.video(info, dir, uploadBudget(limit), 1);
 
       await assertVideo(file, dir);
       assertLessOrEqual(file.bytes, limit);
@@ -199,7 +208,7 @@ Deno.test({
       const { log, lines } = recorder();
 
       const media = createMedia({ codec: 'h265' }, log);
-      const file = await media.gif(await media.probe(url), dir);
+      const file = await media.gif(await media.probe(url), dir, 1);
 
       assertEquals(dirname(file.path), dir);
       assertEquals(extname(file.path), '.avif');
@@ -216,5 +225,62 @@ Deno.test({
       assertEquals(probe.audio, undefined);
       // One line each for the download, the plan and the result.
       assertEquals(lines.length, 3, lines.join('\n'));
+    }),
+});
+
+/** The last frame and the last packet of sound rarely end on the same instant. */
+const LENGTH_SLACK_SECONDS = 0.5;
+
+for (const speed of [2, 0.5]) {
+  Deno.test({
+    name: `e2e: a video at ${speed}x plays for the length that comes to, picture and sound alike`,
+    ignore,
+    fn: () =>
+      withTempDir(async (dir) => {
+        const { log, lines } = recorder();
+
+        const media = createMedia({ codec: 'h265' }, log);
+        const info = await media.probe(url);
+        assert(info.durationSeconds, 'the probe should know the length');
+        const file = await media.video(info, dir, LINK_BUDGET, speed);
+
+        await assertVideo(file, dir);
+        const expected = info.durationSeconds / speed;
+        assertAlmostEquals(file.durationSeconds, expected, LENGTH_SLACK_SECONDS);
+        // Each stream on its own, so that one of them left at its old speed cannot hide.
+        for (const type of ['v', 'a'] as const) {
+          const stream = await streamFields(file.path, type);
+          assertAlmostEquals(Number(stream.duration), expected, LENGTH_SLACK_SECONDS, type);
+        }
+        // Nothing a site serves plays at another speed, so this is always an encode.
+        const made = await probeFile(file.path);
+        assertEquals([made.video?.codec, made.audio?.codec], ['hevc', 'aac']);
+        assert(lines.some((line) => line.includes(` at ${speed}x`)), lines.join('\n'));
+      }),
+  });
+}
+
+Deno.test({
+  name: 'e2e: a gif at four times the speed shows a quarter of the length',
+  ignore,
+  fn: () =>
+    withTempDir(async (dir) => {
+      const media = createMedia({ codec: 'h265' }, recorder().log);
+      const info = await media.probe(url);
+      assert(info.durationSeconds, 'the probe should know the length');
+      const file = await media.gif(info, dir, 4);
+
+      const { video, audio } = await probeFile(file.path);
+      assert(video?.frames && video.frameRate);
+      assertEquals(video.codec, 'av1');
+      assertEquals(audio, undefined);
+      assertLessOrEqual(video.frames, 2000);
+      const { numerator, denominator } = video.frameRate;
+      assertLessOrEqual(numerator / denominator, 60);
+      assertAlmostEquals(
+        video.frames * denominator / numerator,
+        info.durationSeconds / 4,
+        LENGTH_SLACK_SECONDS,
+      );
     }),
 });

@@ -12,11 +12,16 @@ import {
   parseMediaProbe,
   planEncode,
   posterArgs,
+  retimed,
+  retimeFilters,
   type Size,
+  tempoFilter,
 } from './ffmpeg.ts';
 
 type Video = NonNullable<MediaProbe['video']>;
 type Audio = NonNullable<MediaProbe['audio']>;
+
+const fps = (numerator: number, denominator = 1): FrameRate => ({ numerator, denominator });
 
 /** A 720p h264 + AAC download, the commonest thing yt-dlp hands over. `null` audio means a silent file. */
 const source = (
@@ -743,4 +748,187 @@ Deno.test('describePlan fits a plan on one line', () => {
   ];
 
   for (const [each, expected] of cases) assertEquals(describePlan(each), expected);
+});
+
+Deno.test('retimed: the rate frames go by at another speed, exactly', () => {
+  const cases: ReadonlyArray<readonly [FrameRate, number, FrameRate]> = [
+    [fps(30), 1, fps(30)],
+    [fps(30), 2, fps(60)],
+    [fps(30), 0.5, fps(15)],
+    [fps(60), 1.5, fps(90)],
+    [fps(24), 1.25, fps(30)],
+    [fps(30000, 1001), 4, fps(120000, 1001)],
+    [fps(30000, 1001), 0.25, fps(7500, 1001)],
+    [fps(25), 0.33, fps(33, 4)],
+  ];
+  for (const [rate, speed, expected] of cases) {
+    assertEquals(
+      retimed(rate, speed),
+      expected,
+      `${rate.numerator}/${rate.denominator} at ${speed}`,
+    );
+  }
+});
+
+Deno.test('tempoFilter: one atempo from half speed to double, several in a row beyond', () => {
+  const cases: ReadonlyArray<readonly [number, string]> = [
+    [0.5, 'atempo=0.5'],
+    [0.75, 'atempo=0.75'],
+    [1.5, 'atempo=1.5'],
+    [2, 'atempo=2'],
+    [2.5, 'atempo=2,atempo=1.25'],
+    [3, 'atempo=2,atempo=1.5'],
+    [4, 'atempo=2,atempo=2'],
+    [0.3, 'atempo=0.5,atempo=0.6'],
+    [0.25, 'atempo=0.5,atempo=0.5'],
+  ];
+  for (const [speed, expected] of cases) assertEquals(tempoFilter(speed), expected);
+});
+
+Deno.test('retimeFilters: every frame gets its new time, then the frame rate is settled', () => {
+  assertEquals(retimeFilters({ speed: 2, frameRate: fps(30) }), ['setpts=PTS/2', 'fps=30']);
+  assertEquals(
+    retimeFilters({ speed: 0.5, frameRate: fps(15000, 1001) }),
+    ['setpts=PTS/0.5', 'fps=15000/1001'],
+  );
+  // A file that never said its frame rate keeps every frame it has.
+  assertEquals(retimeFilters({ speed: 1.25 }), ['setpts=PTS/1.25']);
+});
+
+Deno.test('planEncode at another speed encodes both streams, whatever they came as', () => {
+  // The download every other test keeps as it is: small, H.264 and AAC.
+  const probe = source({ frameRate: fps(30) });
+  assertEquals(planEncode(probe, 'h265', LINK_BUDGET, 1), {
+    videoStream: 0,
+    video: { kind: 'copy', codec: 'h264' },
+    audio: { kind: 'copy' },
+  });
+
+  // Sped up, it keeps its frame rate and so loses every other frame. The 1.5 Mbit/s it came
+  // at would be 3 over half the time, which is more than an encode is ever given.
+  assertEquals(planEncode(probe, 'h265', LINK_BUDGET, 2), {
+    videoStream: 0,
+    video: {
+      kind: 'encode',
+      codec: 'h265',
+      cq: 32,
+      maxBitrate: 2_000_000,
+      retime: { speed: 2, frameRate: fps(30) },
+    },
+    audio: { kind: 'encode', bitrate: 96_000, tempo: 2 },
+  });
+
+  // Slowed down, it keeps every frame, each shown for longer, and the bits it came with
+  // are spread over twice the time.
+  const slowed = planEncode(probe, 'h264', LINK_BUDGET, 0.5);
+  assertEquals(slowed.video, {
+    kind: 'encode',
+    codec: 'h264',
+    cq: 32,
+    maxBitrate: 750_000,
+    retime: { speed: 0.5, frameRate: fps(15) },
+  });
+  assertEquals(slowed.audio, { kind: 'encode', bitrate: 96_000, tempo: 0.5 });
+
+  const cases: ReadonlyArray<readonly [string, MediaProbe, number, EncodePlan['audio']]> = [
+    ['Opus is made again too', source({}, { codec: 'opus' }), 1.5, {
+      kind: 'encode',
+      bitrate: 96_000,
+      tempo: 1.5,
+    }],
+    ['a silent video stays silent', source({}, null), 2, { kind: 'none' }],
+  ];
+  for (const [name, each, speed, audio] of cases) {
+    const plan = planEncode(each, 'h265', LINK_BUDGET, speed);
+    assertEquals(plan.audio, audio, name);
+    // No frame rate was stated here, so none is forced on the result.
+    assertEquals(plan.video.kind === 'encode' && plan.video.retime, { speed }, name);
+  }
+});
+
+Deno.test('planEncode fits the length a video plays for, not the length it came at', () => {
+  const tenMebibytes = uploadBudget(10 * 1024 * 1024);
+  const threeMinutes: MediaProbe = {
+    ...source({ codec: 'vp9', width: 1920, height: 1080, frameRate: fps(30) }),
+    durationSeconds: 180,
+  };
+  const height = (speed: number): number | undefined => {
+    const { video } = planEncode(threeMinutes, 'h265', tenMebibytes, speed);
+    return video.kind === 'encode' ? video.scale?.height : undefined;
+  };
+  // 90 seconds, 3 minutes and 6 minutes of video in the same 10 MiB.
+  assertEquals([2, 1, 0.5].map(height), [720, 480, 360]);
+
+  // Sound that has to shrink to fit still plays at the speed asked for.
+  const { audio } = planEncode(
+    { ...threeMinutes, durationSeconds: 500 },
+    'h265',
+    tenMebibytes,
+    0.9,
+  );
+  assertEquals(audio, { kind: 'encode', bitrate: 48_000, tempo: 0.9 });
+
+  // Twelve minutes fit nowhere in 10 MiB, but six do, which is what they are at twice the speed.
+  const twelveMinutes = { ...threeMinutes, durationSeconds: 720 };
+  assertThrows(
+    () => planEncode(twelveMinutes, 'h265', tenMebibytes),
+    Error,
+    'This video is 12.0 minutes long. Discord takes no file over 10.5 MB here',
+  );
+  assertEquals(planEncode(twelveMinutes, 'h265', tenMebibytes, 2).video.kind, 'encode');
+  assertThrows(
+    () => planEncode({ ...threeMinutes, durationSeconds: 360 }, 'h265', tenMebibytes, 0.5),
+    Error,
+    'This video is 12.0 minutes long at 0.5x. Discord takes no file over 10.5 MB here',
+  );
+});
+
+Deno.test('encodeArgs: a change of speed re-times the picture before scaling it, and the sound to match', () => {
+  const args = encodeArgs('in.mp4', 'out.mp4', {
+    videoStream: 0,
+    video: {
+      kind: 'encode',
+      codec: 'h265',
+      cq: 32,
+      maxBitrate: 2_000_000,
+      scale: { width: 1280, height: 720 },
+      retime: { speed: 4, frameRate: fps(30000, 1001) },
+    },
+    audio: { kind: 'encode', bitrate: 96_000, tempo: 4 },
+  });
+
+  assertEquals(args, [
+    ...['-hide_banner', '-loglevel', 'error', '-nostats', '-y'],
+    ...['-hwaccel', 'cuda'],
+    ...['-i', 'in.mp4'],
+    ...['-map', '0:0'],
+    ...[
+      '-vf',
+      'setpts=PTS/4,fps=30000/1001,scale=1280:720:flags=bilinear,format=nv12|yuv420p',
+    ],
+    ...['-c:v', 'hevc_nvenc', '-preset', 'p1'],
+    ...['-rc', 'vbr', '-cq', '32', '-b:v', '0', '-maxrate', '2000000', '-bufsize', '4000000'],
+    ...['-profile:v', 'main', '-tag:v', 'hvc1'],
+    ...['-map', '0:a:0', '-af', 'atempo=2,atempo=2', '-c:a', 'aac', '-b:a', '96000', '-ac', '2'],
+    ...['-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1'],
+    ...['-movflags', '+faststart'],
+    'out.mp4',
+  ]);
+});
+
+Deno.test('describePlan says how fast, and at what frame rate, a re-timed video plays', () => {
+  const plan = (speed: number): EncodePlan =>
+    planEncode(source({ frameRate: fps(30000, 1001) }), 'h265', LINK_BUDGET, speed);
+  assertEquals(
+    describePlan(plan(2)),
+    'video: hevc_nvenc cq 32 max 2000k at 2x and 30000/1001 fps, audio: aac 96k',
+  );
+  assertEquals(
+    describePlan(plan(0.5)),
+    'video: hevc_nvenc cq 32 max 750k at 0.5x and 15000/1001 fps, audio: aac 96k',
+  );
+  assertEquals(
+    describePlan(planEncode(source(), 'h265', LINK_BUDGET, 1.25)),
+    'video: hevc_nvenc cq 32 max 1875k at 1.25x, audio: aac 96k',
+  );
 });
