@@ -8,6 +8,7 @@ import { previewPage } from './pages.ts';
 import { withTempDir } from './process.ts';
 import { evictions } from './room.ts';
 import { NORMAL_SPEED, speedLabel } from './speed.ts';
+import { shortLink } from './torrent.ts';
 import type { Logger, Media, MediaFile, Share, Store, Upload, VideoInfo } from './types.ts';
 
 export type ShareDeps = Readonly<{
@@ -155,7 +156,7 @@ export const createShare = (deps: ShareDeps): Share => {
       ]);
       return video.bytes;
     });
-    log.info(`published ${keys.page} (${megabytes(bytes)}) from ${info.url}`);
+    log.info(`published ${keys.page} (${megabytes(bytes)}) from ${shortLink(info.url)}`);
     return url;
   };
 
@@ -168,7 +169,7 @@ export const createShare = (deps: ShareDeps): Share => {
       await keep([fileItem(key, gif, 'image/avif')]);
       return gif.bytes;
     });
-    log.info(`published ${key} (${megabytes(bytes)}) from ${info.url}`);
+    log.info(`published ${key} (${megabytes(bytes)}) from ${shortLink(info.url)}`);
     return url;
   };
 
@@ -178,7 +179,7 @@ export const createShare = (deps: ShareDeps): Share => {
       try {
         return await upload();
       } catch (error) {
-        log.error(`publishing ${key} from ${info.url} failed`, error);
+        log.error(`publishing ${key} from ${shortLink(info.url)} failed`, error);
         throw error;
       }
     });

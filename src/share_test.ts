@@ -565,12 +565,19 @@ Deno.test('share: what picks a video out of a torrent reaches the probe, and eac
     },
   };
   const { store, keys } = fakeStore();
-  const share = shareOf(torrent, store);
+  const { log, of } = recordingLog();
+  const share = shareOf(torrent, store, log);
 
-  assertEquals(await share.video(magnet, 1, '2'), {
+  // The trackers of a link are long, and say nothing the hash does not.
+  const tracked = `${magnet}&tr=udp%3A%2F%2Ftracker.example.org%3A1337%2Fannounce`;
+  assertEquals(await share.video(tracked, 1, '2'), {
     title: 'Episode 2',
     url: `https://v.example.com/video/torrent-${hash}-2`,
   });
+  assertEquals(of('info').at(-1), [
+    'info',
+    `published video/torrent-${hash}-2 (0.0 MB) from ${magnet}`,
+  ]);
   assertEquals(
     (await share.gif(magnet, 1, '3')).url,
     `https://v.example.com/gif/torrent-${hash}-3.avif`,
