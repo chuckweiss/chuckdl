@@ -144,6 +144,8 @@ export const selectionArgs = (options: MediaOptions, wanted: Wanted): string[] =
  * its catch-all, which takes a video file at the address itself or a player in the page there.
  */
 const siteArgs = (options: MediaOptions): string[] => [
+  '--extractor-args',
+  'generic:impersonate',
   '--no-playlist',
   '--playlist-items',
   '1',

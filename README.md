@@ -101,7 +101,7 @@ Measured on the Blender Foundation's open films: Sintel (129 MB, 15 minutes of H
 
 What it cannot do:
 
-- **A site behind a bot check.** Where Cloudflare or the like asks to "verify you are human", yt-dlp is answered with a 403 and the bot reports that. yt-dlp has a setting to pose as a browser (`--impersonate`); the bot does not use it.
+- **A site behind a bot check, some of the time.** Where Cloudflare or the like turns away what is not a browser, yt-dlp is answered with a 403. The bot has yt-dlp's catch-all pose as a browser for its first request (`generic:impersonate`), which is aimed at checks that go by what the client looks like. A check that has the browser run a script first still ends in a 403, and the bot reports that. Which sites this opens has not been measured. Sites yt-dlp knows by name are asked as before.
 - **A page that builds its player with scripts.** The catch-all reads the page as it is sent and runs nothing.
 - **A picture.** A `.gif` or `.webp` file is an image, not a video, and yt-dlp does not take it.
 
