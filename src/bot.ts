@@ -1,13 +1,12 @@
 /**
- * The Discord side: one `/dl` slash command, answered by downloading a video and either
- * linking to it or to its animation (when link sharing is set up) or attaching it.
+ * The Discord side: one `/dl` slash command, answered by downloading a video and attaching
+ * it or its animation, or linking to it when it is too big to attach and link sharing is set up.
  *
  * The command definition, request parsing and reply text are data and plain functions;
  * `createDiscordBot` only wires discordeno's events to them.
  */
 
 import { retry, RetryError, type RetryOptions } from '@std/async';
-import { basename } from '@std/path';
 import {
   ApplicationCommandOptionTypes,
   ApplicationCommandTypes,
@@ -23,10 +22,10 @@ import {
 import { uploadBudget } from './budget.ts';
 import { MINUTE, SECOND, seconds, span, userMessage } from './format.ts';
 import { isLocalLink, isRecord, parseHttpUrl, positive } from './narrow.ts';
-import { withTempDir } from './process.ts';
+import { attachmentOf, withTempDir } from './process.ts';
 import { atSpeed, MAX_SPEED, MIN_SPEED, NORMAL_SPEED, parseSpeed } from './speed.ts';
 import { isTorrentLink, parseMagnetLink, shortLink } from './torrent.ts';
-import type { Logger, Media, Share } from './types.ts';
+import type { Attachment, Fits, Logger, Media, Share } from './types.ts';
 
 export type BotDeps = Readonly<{ token: string; media: Media; share?: Share; log: Logger }>;
 
@@ -35,7 +34,12 @@ export type DiscordBot = Readonly<{
   start: () => Promise<void>;
 }>;
 
-/** How the result is delivered. */
+/**
+ * How the result is delivered. `link` is the video at its best: posted as a file when Discord
+ * takes one that size here, and as a link to it in the store when not. `file` is always a
+ * file, made smaller until Discord takes it. `gif` is the animation, a file or a link as for
+ * `link`.
+ */
 export type Mode = 'link' | 'file' | 'gif';
 
 /**
@@ -74,8 +78,8 @@ const COMMAND_NAME = 'dl';
 export const MESSAGE_LIMIT = 2000;
 
 const MODE_LABELS: Readonly<Record<Mode, string>> = {
-  link: 'Link that plays inline',
-  file: 'Upload the video file',
+  link: 'File, or a link when it is too big for one',
+  file: 'File, made smaller when it is too big',
   gif: 'Silent looping GIF',
 };
 
@@ -310,21 +314,31 @@ const textMessage = (content: string, suppressEmbeds = false): InteractionCallba
   allowedMentions: NO_MENTIONS,
 });
 
-/** Does the work for one request and resolves to the message that replaces "thinking…". */
+const fileMessage = (file: Attachment): InteractionCallbackData => ({
+  files: [file],
+  allowedMentions: NO_MENTIONS,
+});
+
+/**
+ * Does the work for one request and resolves to the message that replaces "thinking…".
+ * Where there is a store, `fits` says of the finished file whether it is posted as one, and
+ * without it the file is stored and linked.
+ */
 const fulfil = async (
   { url, mode, speed, file }: DlRequest,
   { media, share }: Pick<BotDeps, 'media' | 'share'>,
   uploadLimitBytes: number,
+  fits?: Fits,
 ): Promise<InteractionCallbackData> => {
-  // `parseRequest` lets `link` through only when sharing is set up.
-  if (mode === 'link' && share !== undefined) {
-    const published = await share.video(url, speed, file);
-    return textMessage(linkReply(published.title, published.url));
-  }
-  // The link alone: Discord shows the animation in its place, and hides a link that is the
-  // whole message.
-  if (mode === 'gif' && share !== undefined) {
-    return textMessage((await share.gif(url, speed, file)).url);
+  // Without a store `parseRequest` lets only `file` and `gif` through, and both are attached.
+  if (mode !== 'file' && share !== undefined) {
+    const shared = mode === 'gif'
+      ? await share.gif(url, speed, file, fits)
+      : await share.video(url, speed, file, fits);
+    if ('file' in shared) return fileMessage(shared.file);
+    // For a GIF the link alone: Discord shows the animation in its place, and hides a link
+    // that is the whole message.
+    return textMessage(mode === 'gif' ? shared.url : linkReply(shared.title, shared.url));
   }
 
   return await withTempDir(async (dir) => {
@@ -333,9 +347,7 @@ const fulfil = async (
       ? media.gif(info, dir, speed)
       // Made to fit what Discord takes here, or the upload would be refused for its size.
       : media.video(info, dir, uploadBudget(uploadLimitBytes), speed));
-    // Read into memory here, because the directory is gone by the time the reply is sent.
-    const blob = new Blob([await Deno.readFile(made.path)]);
-    return { files: [{ name: basename(made.path), blob }], allowedMentions: NO_MENTIONS };
+    return fileMessage(await attachmentOf(made.path));
   });
 };
 
@@ -370,8 +382,9 @@ export const ANSWER_WINDOW = 14 * MINUTE;
 
 /**
  * What replaces "thinking…" when the work will outlast the time Discord gives an answer.
- * A link is stored once made and a second command for it joins the first, so asking again
- * gets it. A file is made for one reply and lost with it.
+ * Where there is a store, what is finished too late to post is stored whatever its size, and
+ * a second command for it joins the first, so asking again gets it. What was asked for as a
+ * file is made for one reply and lost with it.
  */
 export const lateReply = ({ url, mode }: DlRequest, canShare: boolean): string => {
   const late = `${
@@ -379,8 +392,8 @@ export const lateReply = ({ url, mode }: DlRequest, canShare: boolean): string =
   } is taking longer than the 15 minutes Discord allows for an answer`;
   if (!canShare) return `${late}, so the file cannot be posted.`;
   return mode === 'file'
-    ? `${late}, so the file cannot be posted. Something this big needs ` +
-      `\`as: ${MODE_LABELS.link}\`: a link is kept once it is made.`
+    ? `${late}, so the file cannot be posted. Use \`as: ${MODE_LABELS.link}\` for something ` +
+      'this big: what is finished late is kept as a link.'
     : `${late}, so it cannot be posted here. It is still being made: run the same command ` +
       'again in a few minutes, and it answers as soon as it is ready.';
 };
@@ -420,16 +433,27 @@ export const answerDl = async (
       .catch((error) => log.error(`Could not say that /dl ${shortLink(url)} is late`, error));
   }, windowMs);
 
+  // Asked when the file is finished. Past the window nothing fits, because nothing can be
+  // posted: it goes to the store, where asking again finds it.
+  const limit = responder.uploadLimitBytes;
+  const fits: Fits = (bytes) => !late && bytes <= limit;
+
   try {
     await responder.defer();
-    const reply = await fulfil(parsed.request, deps, responder.uploadLimitBytes);
+    const reply = await fulfil(parsed.request, deps, limit, fits);
     // Stopped before the upload, or the two would both be editing the one message.
     clearTimeout(window);
     if (late) {
       log.info(`${asked}: done in ${elapsed()}, too late to post`);
       return;
     }
-    await send(responder, reply);
+    await send(responder, reply).catch(async (error) => {
+      // Discord has the last word on what it takes, whatever limit it stated. What it refuses
+      // as a file is made again for the store, where a link will do and there is one to give.
+      if (!isTooLarge(error) || !canShare || mode === 'file') throw error;
+      log.warn(`${asked}: refused as a file for its size, so it is made again and stored`);
+      await send(responder, await fulfil(parsed.request, deps, limit));
+    });
     log.info(`${asked}: ok in ${elapsed()}`);
   } catch (error) {
     log.error(`${asked}: failed after ${elapsed()}`, error);

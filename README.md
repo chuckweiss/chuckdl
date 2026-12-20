@@ -8,11 +8,13 @@ Written in Deno with discordeno.
 /dl url:<video url or magnet link> [as: link | file | gif] [speed: 0.25 to 4] [file: <which video of a torrent>]
 ```
 
-| Mode   | What you get                                                                                                                                                                                    |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `link` | The video is stored in a Cloudflare R2 bucket and the bot replies with a link to a small page there, which Discord plays inline. Default once R2 is configured.                                 |
-| `file` | The video is uploaded to Discord as an attachment, made small enough for the upload limit where the command was run. Default while R2 is not configured.                                        |
-| `gif`  | A silent, looping animation (animated AVIF). With R2 configured it is stored there and posted as a link, which Discord shows as the animation itself; without, it is uploaded as an attachment. |
+| Mode   | What you get                                                                                                                                                                                                                                                                              |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `link` | The video at its best. When Discord takes a file that size where the command was run, it is uploaded as an attachment. When not, it is stored in a Cloudflare R2 bucket and the bot replies with a link to a small page there, which Discord plays inline. Default once R2 is configured. |
+| `file` | Always an attachment: the video is made small enough for the upload limit where the command was run. Default while R2 is not configured.                                                                                                                                                  |
+| `gif`  | A silent, looping animation (animated AVIF), uploaded as an attachment. With R2 configured, one too big to upload is stored there and posted as a link, which Discord shows as the animation itself.                                                                                      |
+
+In Discord the three are offered as "File, or a link when it is too big for one", "File, made smaller when it is too big" and "Silent looping GIF". See [File or link](#file-or-link) for how the first decides.
 
 The bot is built to be fast, and the fastest encode is none. It downloads the best rendition the site has in H.264 or H.265 that Discord will show promptly (resolution first, then frame rate) and only repackages it as an mp4 that starts playing before it has finished loading. AAC and Opus audio are kept as they are too. Twelve minutes of 1080p from YouTube take about 12 seconds, nearly all of it the download.
 
@@ -25,9 +27,21 @@ A video is encoded only when one of these is true:
 
 An encode is made for speed, not looks: at most 720p (the cap is on the shorter side, so portrait video is at most 720 wide), at a low bitrate, decoded and encoded on the GPU. Ten minutes of 720p60 take about 18 seconds; 4K is the slow case, at about 7 times real time. Its codec is the one `VIDEO_CODEC` names: H.265 by default, because it is smaller and saves to iPhone Photos, or `h264`. `VIDEO_CODEC` changes nothing about a video that is kept as it is.
 
+### File or link
+
+With R2 configured, `link` and `gif` post the file itself whenever Discord takes it, and use R2 only for what is too big. The video is made the same either way, sized as the next section says, and the finished file is weighed against the upload limit Discord states with the command (see [what Discord takes as a file](#sizes-what-discord-takes-as-a-file)). One that fits is uploaded and never stored. One that does not is stored and linked.
+
+Three things end in a link whatever their size:
+
+- **Already stored.** A video that is in the bucket is answered with its link at once, without downloading it again.
+- **Finished too late.** After the 15 minutes Discord allows, nothing can be posted, so the result is stored and the same command run again gets its link.
+- **Refused after all.** If Discord turns the upload down for its size despite the limit it stated, the video is made again, stored and linked.
+
+A file that was uploaded is not kept anywhere by the bot: asking for the same video again downloads it again.
+
 ### Sizes: what Discord plays
 
-There is no quality setting. The bot sizes every video so that the link it posts plays, from two numbers measured in Discord with files on R2:
+There is no quality setting. The bot sizes every video so that a link to it plays, from two numbers measured in Discord with files on R2:
 
 | Size               | What Discord does                                                                                                                                                                  |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -82,7 +96,7 @@ Measured on a 3:33 music video: `speed: 2` took 16 seconds, two of them the enco
 
 - **Which video.** A torrent with one video needs nothing said. Neither does a film beside its sample and extras: a video that every other is under half the size of is taken. A season is refused with a numbered list of its videos, and `file:` then picks one, by that number or by part of its name (`file: 3`, `file: S01E03`). Each video of a torrent is published as its own link.
 - **Size.** A torrent has one rendition, so the whole file comes down before any of it is made smaller, and nothing says how long it plays until then. A two-hour film ends up at 360p like any other two-hour video. A video over 20 GB is refused before anything is fetched.
-- **Time.** Discord takes the answer to a command for 15 minutes. When a torrent needs longer, the reply says so after 14, and the work carries on: run the same command again and it answers as soon as the link is ready. A file cannot be sent late, so something that big needs `as: link`.
+- **Time.** Discord takes the answer to a command for 15 minutes. When a torrent needs longer, the reply says so after 14, and the work carries on. What it makes is stored whatever its size, so run the same command again and it answers with the link as soon as it is ready. With `as: file` nothing is stored and a file cannot be sent late, so something that big needs `as: link`.
 - **Finding it.** The bot asks four open trackers first, then the link's own, and the DHT throughout. Old links name trackers that are long dead, and aria2c asks one at a time, waiting 17 seconds on each that does not answer. A torrent marked private is only ever asked about at its own tracker.
 - **Sharing.** aria2c stops the moment the video is whole: it does not stay to seed. While it downloads it uploads to other peers, as the protocol has it, at 1 MB/s at most. Like any torrent client it shows the PC's address to everyone else on the torrent.
 - **Not done.** Subtitles are dropped, and so is every audio track but the first. A torrent of the newer kind only (BitTorrent v2, no v1 hash) cannot be fetched.
@@ -269,7 +283,7 @@ Manual experiments in Discord:
 | `src/media.ts`   | The download-then-encode pipeline                                       |
 | `src/memo.ts`    | Single-flight cache that de-duplicates concurrent work                  |
 | `src/r2.ts`      | R2 storage over the S3 API                                              |
-| `src/share.ts`   | Publish a video with its poster and page, or its animation, once        |
+| `src/share.ts`   | Download once: hand back what fits as a file, publish the rest          |
 | `src/room.ts`    | Which stored videos go, oldest first, when a new one would not fit      |
 | `src/pages.ts`   | The HTML page a link points at                                          |
 | `src/bot.ts`     | The `/dl` command                                                       |

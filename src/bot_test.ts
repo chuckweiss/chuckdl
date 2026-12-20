@@ -53,6 +53,23 @@ Deno.test('commandsFor: one global /dl, everywhere, with link only when sharing'
   assertEquals(choices(true), ['link', 'file', 'gif']);
   assertEquals(choices(false), ['file', 'gif']);
 
+  // What each choice is called says what it does when a file is too big, and the default is named.
+  const as = (canShare: boolean) =>
+    commandsFor(canShare)[0]?.options?.find((option) => option.name === 'as');
+  assertEquals(as(true)?.choices?.map((choice) => choice.name), [
+    'File, or a link when it is too big for one',
+    'File, made smaller when it is too big',
+    'Silent looping GIF',
+  ]);
+  assertEquals(
+    as(true)?.description,
+    'How to send it (default: file, or a link when it is too big for one)',
+  );
+  assertEquals(
+    as(false)?.description,
+    'How to send it (default: file, made smaller when it is too big)',
+  );
+
   const [command, ...rest] = commandsFor(true);
   assertEquals(rest, []);
   assertEquals(command?.name, 'dl');
@@ -289,7 +306,8 @@ Deno.test('failureReply: the cause chain is never shown', () => {
 Deno.test('tooLargeReply suggests the link mode only when there is one', () => {
   assertEquals(
     tooLargeReply(true),
-    'That video is too big for Discord to accept as a file here. Try `as: Link that plays inline` instead.',
+    'That video is too big for Discord to accept as a file here. ' +
+      'Try `as: File, or a link when it is too big for one` instead.',
   );
   assertEquals(tooLargeReply(false), 'That video is too big for Discord to accept as a file here.');
 });
@@ -377,6 +395,91 @@ Deno.test('answerDl: gif mode posts the link alone when there is a store', async
   assertEquals(recorded.edits[0]?.content, 'https://v.example.com/gif/x-a.avif');
   assertEquals(recorded.edits[0]?.files, undefined);
   assertEquals(recorded.edits[0]?.allowedMentions, { parse: [] });
+  assertEquals(recorded.errors, []);
+});
+
+Deno.test('answerDl: what fits is posted as a file, video or GIF, though there is a store', async () => {
+  for (const mode of ['link', 'gif'] as const) {
+    const recorded = fresh();
+    const file = { name: 'x-a.bin', blob: new Blob([new Uint8Array(4)]) };
+    const share: Share = {
+      video: () => Promise.resolve({ title: 'Cat', file }),
+      gif: () => Promise.resolve({ title: 'Cat', file }),
+    };
+    await answerDl(
+      deps(recorded, fakeMedia(1), share),
+      fakeResponder(recorded),
+      dl('https://x.com/a', mode),
+    );
+    assertEquals(recorded.calls, ['defer', 'edit'], mode);
+    assertEquals(recorded.edits[0]?.files, [file], mode);
+    assertEquals(recorded.edits[0]?.content, undefined, mode);
+    assertEquals(recorded.edits[0]?.allowedMentions, { parse: [] }, mode);
+    assertEquals(recorded.errors, [], mode);
+  }
+});
+
+Deno.test('answerDl: a file fits when Discord takes one that size where it was asked for', async () => {
+  const boosted = 50 * 1024 * 1024;
+  for (const limit of [ASSUMED_UPLOAD_LIMIT, boosted]) {
+    const recorded = fresh();
+    const answers: boolean[] = [];
+    const share: Share = {
+      ...fakeShare,
+      video: (url, speed, file, fits) => {
+        answers.push(...[limit - 1, limit, limit + 1].map((bytes) => fits?.(bytes) ?? false));
+        return fakeShare.video(url, speed, file);
+      },
+    };
+    await answerDl(
+      deps(recorded, fakeMedia(1), share),
+      { ...fakeResponder(recorded), uploadLimitBytes: limit },
+      dl('https://x.com/a'),
+    );
+    assertEquals(answers, [true, true, false], String(limit));
+  }
+});
+
+Deno.test('answerDl: nothing fits once it is too late to post, so it is stored for whoever asks again', async () => {
+  const recorded = fresh();
+  const answers: boolean[] = [];
+  const share: Share = {
+    ...fakeShare,
+    video: async (url, speed, file, fits) => {
+      answers.push(fits?.(1) ?? false);
+      await delay(60);
+      answers.push(fits?.(1) ?? false);
+      return await fakeShare.video(url, speed, file);
+    },
+  };
+  await answerDl(deps(recorded, fakeMedia(1), share), fakeResponder(recorded), dl(MAGNET), 20);
+  assertEquals(answers, [true, false]);
+});
+
+Deno.test('answerDl: a file Discord refuses for its size is made again for the store, and linked', async () => {
+  const recorded = fresh();
+  const cause = { ok: false, status: 413, body: 'Request entity too large' };
+  const refuse = (data: InteractionCallbackData) =>
+    data.files ? new Error('Failed to send request to discord.', { cause }) : undefined;
+  const attached: boolean[] = [];
+  const file = { name: 'x-a.mp4', blob: new Blob([new Uint8Array(4)]) };
+  const share: Share = {
+    ...fakeShare,
+    video: (url, speed, pick, fits) => {
+      const attach = fits?.(4) ?? false;
+      attached.push(attach);
+      return attach ? Promise.resolve({ title: 'Cat', file }) : fakeShare.video(url, speed, pick);
+    },
+  };
+  await answerDl(
+    deps(recorded, fakeMedia(1), share),
+    fakeResponder(recorded, refuse),
+    dl('https://x.com/a'),
+  );
+  // Asked twice: the second time nothing fits, whatever its size.
+  assertEquals(attached, [true, false]);
+  assertEquals(recorded.calls, ['defer', 'edit', 'edit']);
+  assertEquals(recorded.edits[1]?.content, '[Cat](https://v.example.com/video/x-a)');
   assertEquals(recorded.errors, []);
 });
 
@@ -757,8 +860,9 @@ Deno.test('lateReply: what can still be had once Discord has stopped waiting', (
   }
   assertEquals(
     lateReply(asked('file'), true),
-    `${late}, so the file cannot be posted. Something this big needs ` +
-      '`as: Link that plays inline`: a link is kept once it is made.',
+    `${late}, so the file cannot be posted. Use ` +
+      '`as: File, or a link when it is too big for one` for something this big: ' +
+      'what is finished late is kept as a link.',
   );
   // Without a store a GIF is a file too, and there is nothing else to suggest.
   for (const mode of ['file', 'gif'] as const) {

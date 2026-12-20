@@ -148,3 +148,26 @@ Deno.test('memo: expired entries are dropped before live ones', async () => {
   await memo('live', task('live'));
   assertEquals(runs, ['failing', 'live', 'new']);
 });
+
+Deno.test('memo: the TTL can go by what the run resolved to, and at zero nothing is remembered', async () => {
+  const clock = fakeClock();
+  const memo = createMemo<number>({
+    ttlMs: (value) => value % 2 === 0 ? 1000 : 0,
+    errorTtlMs: 100,
+    now: clock.now,
+  });
+  let runs = 0;
+  const task = () => Promise.resolve(++runs);
+
+  // Odd: shared while in flight, and gone the moment it settles.
+  const first = memo('a', task);
+  assertStrictEquals(memo('a', task), first);
+  assertEquals(await first, 1);
+
+  // Even: kept for its second.
+  assertEquals(await memo('a', task), 2);
+  clock.advance(999);
+  assertEquals(await memo('a', task), 2);
+  clock.advance(1);
+  assertEquals(await memo('a', task), 3);
+});

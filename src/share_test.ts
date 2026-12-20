@@ -1,5 +1,12 @@
-import { assert, assertEquals, assertRejects, assertStringIncludes } from '@std/assert';
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertStringIncludes,
+} from '@std/assert';
 import { delay } from '@std/async';
+import { join } from '@std/path';
 import { LINK_BUDGET } from './budget.ts';
 import { createShare, gifKey, isOwn, titleAt, videoKeys } from './share.ts';
 import type {
@@ -99,6 +106,13 @@ const videoOf = (bytes: number): VideoTask => (_info, dir) =>
     height: 800,
     durationSeconds: 60,
   });
+
+/** A video that is really on disk, for when it is read back to be posted as a file. */
+const writtenVideo = (bytes: number): VideoTask => async (_info, dir) => {
+  const path = join(dir, 'youtube-abc.mp4');
+  await Deno.writeFile(path, new Uint8Array(bytes));
+  return { path, bytes, width: 1920, height: 800, durationSeconds: 60 };
+};
 
 const fakeMedia = (video: VideoTask = videoOf(42)) => {
   const calls: string[] = [];
@@ -578,14 +592,103 @@ Deno.test('share: what picks a video out of a torrent reaches the probe, and eac
     'info',
     `published video/torrent-${hash}-2 (0.0 MB) from ${magnet}`,
   ]);
-  assertEquals(
-    (await share.gif(magnet, 1, '3')).url,
-    `https://v.example.com/gif/torrent-${hash}-3.avif`,
-  );
+  assertEquals(await share.gif(magnet, 1, '3'), {
+    title: 'Episode 3',
+    url: `https://v.example.com/gif/torrent-${hash}-3.avif`,
+  });
   await share.video(magnet, 1);
   assertEquals(picks, ['2', '3', undefined]);
   assertEquals(keys().filter((key) => key.endsWith('.mp4')), [
     `video/torrent-${hash}-2.mp4`,
     `video/torrent-${hash}-1.mp4`,
   ]);
+});
+
+Deno.test('share: a video that fits is handed back as a file, and nothing is stored', async () => {
+  const sizes: number[] = [];
+  const { media, calls: mediaCalls } = fakeMedia(writtenVideo(42));
+  const { store, calls } = fakeStore();
+  const { log, of } = recordingLog();
+
+  const shared = await shareOf(media, store, log).video(info.url, 1, undefined, (bytes) => {
+    sizes.push(bytes);
+    return true;
+  });
+  assert('file' in shared);
+  assertEquals(shared.title, 'A video');
+  assertEquals([shared.file.name, shared.file.blob.size], ['youtube-abc.mp4', 42]);
+  // Asked once, of the finished file.
+  assertEquals(sizes, [42]);
+  // No poster and no page: those are what a link is made of.
+  assertEquals(mediaCalls, [`probe ${info.url}`, `video ${info.url}`]);
+  assertEquals(calls, [`has ${PAGE}`]);
+  assertEquals(of('info').map(([, message]) => message), [
+    `${PAGE} (0.0 MB) from ${info.url} fits as a file, and is not stored`,
+  ]);
+});
+
+Deno.test('share: a video that does not fit is stored and linked', async () => {
+  const { media } = fakeMedia(writtenVideo(42));
+  const { store, calls } = fakeStore();
+
+  const tooBig = (bytes: number) => bytes < 42;
+  assertEquals(await shareOf(media, store).video(info.url, 1, undefined, tooBig), PUBLISHED);
+  assertEquals(calls.filter((call) => call.startsWith('put')).length, 3);
+});
+
+Deno.test('share: what is in the store is linked without asking whether it fits', async () => {
+  const { media, calls: mediaCalls } = fakeMedia();
+  const notAsked = () => {
+    throw new Error('not asked');
+  };
+
+  const videos = shareOf(media, fakeStore([PAGE, VIDEO]).store);
+  assertEquals(await videos.video(info.url, 1, undefined, notAsked), PUBLISHED);
+  const gifs = shareOf(media, fakeStore([GIF]).store);
+  assertEquals(await gifs.gif(info.url, 1, undefined, notAsked), GIF_PUBLISHED);
+  assertEquals(mediaCalls, [`probe ${info.url}`, `probe ${info.url}`]);
+});
+
+Deno.test('share: a GIF that fits is handed back as a file, and one that does not is stored', async () => {
+  const written: Media = {
+    ...fakeMedia().media,
+    gif: async (_info, dir) => {
+      const path = join(dir, 'youtube-abc.avif');
+      await Deno.writeFile(path, new Uint8Array(9));
+      return { path, bytes: 9 };
+    },
+  };
+  const { store, calls } = fakeStore();
+  const share = shareOf(written, store);
+
+  const shared = await share.gif(info.url, 1, undefined, (bytes) => bytes <= 9);
+  assert('file' in shared);
+  assertEquals([shared.file.name, shared.file.blob.size], ['youtube-abc.avif', 9]);
+  assertEquals(calls, [`has ${GIF}`]);
+
+  assertEquals(await share.gif(info.url, 1, undefined, (bytes) => bytes < 9), GIF_PUBLISHED);
+  assertEquals(calls.at(-1), `put ${GIF} as image/avif`);
+});
+
+Deno.test('share: a file is shared by those who asked while it was made, and kept for nobody after', async () => {
+  const gate = Promise.withResolvers<void>();
+  const { media, calls: mediaCalls } = fakeMedia(async (asked, dir) => {
+    await gate.promise;
+    return writtenVideo(5)(asked, dir);
+  });
+  const share = shareOf(media, fakeStore().store);
+  const made = () => mediaCalls.filter((call) => call.startsWith('video')).length;
+  const fits = () => true;
+
+  const first = share.video(info.url, 1, undefined, fits);
+  const second = share.video('https://youtu.be/abc', 1, undefined, fits);
+  gate.resolve();
+  const [one, other] = await Promise.all([first, second]);
+  assert('file' in one && 'file' in other);
+  assertStrictEquals(one.file, other.file);
+  assertEquals(made(), 1);
+
+  // Remembering it would be holding the whole file in memory.
+  await share.video(info.url, 1, undefined, fits);
+  assertEquals(made(), 2);
 });

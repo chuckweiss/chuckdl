@@ -1,15 +1,28 @@
-/** Publishing to the store: download once, upload once, post the link. */
+/**
+ * Sharing: download once, then hand the file back when it can be posted as one, or upload it
+ * once to the store and post the link.
+ */
 
 import { LINK_BUDGET } from './budget.ts';
 import { HOUR, megabytes, SECOND } from './format.ts';
 import { createLimiter } from './limit.ts';
 import { createMemo } from './memo.ts';
 import { previewPage } from './pages.ts';
-import { withTempDir } from './process.ts';
+import { attachmentOf, withTempDir } from './process.ts';
 import { evictions } from './room.ts';
 import { NORMAL_SPEED, speedLabel } from './speed.ts';
 import { shortLink } from './torrent.ts';
-import type { Logger, Media, MediaFile, Share, Store, Upload, VideoInfo } from './types.ts';
+import type {
+  Attachment,
+  Fits,
+  Logger,
+  Media,
+  MediaFile,
+  Share,
+  Store,
+  Upload,
+  VideoInfo,
+} from './types.ts';
 
 export type ShareDeps = Readonly<{
   media: Media;
@@ -98,12 +111,23 @@ const stored = <T>(work: Promise<T>): Promise<T> =>
     throw new Error('Storage is unavailable', { cause });
   });
 
+/** What one download came to, before each of those waiting on it gets its own title. */
+type Outcome = Readonly<{ url: string }> | Readonly<{ file: Attachment }>;
+
+/** With nobody to say what fits, nothing is posted as a file and everything is stored. */
+const STORE_ALL: Fits = () => false;
+
 export const createShare = (deps: ShareDeps): Share => {
   const { media, store, limitBytes, log } = deps;
 
   // A failure is remembered briefly, so a repeated command cannot restart a failing download
-  // every few seconds.
-  const publishes = createMemo<string>({ ttlMs: HOUR, errorTtlMs: 60 * SECOND });
+  // every few seconds. A link is remembered for an hour. A file is not remembered at all:
+  // those who asked while it was being made share it, and keeping it would be keeping the
+  // whole of it in memory.
+  const publishes = createMemo<Outcome>({
+    ttlMs: (made) => 'url' in made ? HOUR : 0,
+    errorTtlMs: 60 * SECOND,
+  });
 
   /**
    * The page is written last, so without it an upload stopped halfway. The video is asked
@@ -132,12 +156,29 @@ export const createShare = (deps: ShareDeps): Share => {
       for (const { key, upload } of items) await stored(store.put(key, upload));
     });
 
-  const uploadVideo = async (info: VideoInfo, keys: VideoKeys, speed: number): Promise<string> => {
-    const url = store.url(keys.page);
-    if (await stored(isStored(keys))) return url;
+  /** Read into memory, because its directory is gone by the time it is posted. */
+  const handBack = async (key: string, info: VideoInfo, made: MediaFile): Promise<Outcome> => {
+    const file = await attachmentOf(made.path);
+    log.info(
+      `${key} (${megabytes(made.bytes)}) from ${shortLink(info.url)} fits as a file, ` +
+        'and is not stored',
+    );
+    return { file };
+  };
 
-    const bytes = await withTempDir(async (dir) => {
+  const shareVideo = async (
+    info: VideoInfo,
+    keys: VideoKeys,
+    speed: number,
+    fits: Fits,
+  ): Promise<Outcome> => {
+    const url = store.url(keys.page);
+    if (await stored(isStored(keys))) return { url };
+
+    return await withTempDir(async (dir) => {
       const video = await media.video(info, dir, LINK_BUDGET, speed);
+      if (fits(video.bytes)) return await handBack(keys.page, info, video);
+
       const poster = await media.poster(video, dir);
       const page = previewPage({
         title: titleAt(info.title, speed),
@@ -154,30 +195,35 @@ export const createShare = (deps: ShareDeps): Share => {
         // halfway leaves no page, and is done again from the start.
         textItem(keys.page, page, 'text/html; charset=utf-8'),
       ]);
-      return video.bytes;
+      log.info(`published ${keys.page} (${megabytes(video.bytes)}) from ${shortLink(info.url)}`);
+      return { url };
     });
-    log.info(`published ${keys.page} (${megabytes(bytes)}) from ${shortLink(info.url)}`);
-    return url;
   };
 
-  const uploadGif = async (info: VideoInfo, key: string, speed: number): Promise<string> => {
+  const shareGif = async (
+    info: VideoInfo,
+    key: string,
+    speed: number,
+    fits: Fits,
+  ): Promise<Outcome> => {
     const url = store.url(key);
-    if (await stored(store.has(key))) return url;
+    if (await stored(store.has(key))) return { url };
 
-    const bytes = await withTempDir(async (dir) => {
+    return await withTempDir(async (dir) => {
       const gif = await media.gif(info, dir, speed);
+      if (fits(gif.bytes)) return await handBack(key, info, gif);
+
       await keep([fileItem(key, gif, 'image/avif')]);
-      return gif.bytes;
+      log.info(`published ${key} (${megabytes(gif.bytes)}) from ${shortLink(info.url)}`);
+      return { url };
     });
-    log.info(`published ${key} (${megabytes(bytes)}) from ${shortLink(info.url)}`);
-    return url;
   };
 
-  /** One upload at a time for each key, and one line of log when it fails. */
-  const once = (key: string, info: VideoInfo, upload: () => Promise<string>): Promise<string> =>
+  /** One download at a time for each key, and one line of log when it fails. */
+  const once = (key: string, info: VideoInfo, work: () => Promise<Outcome>): Promise<Outcome> =>
     publishes(key, async () => {
       try {
-        return await upload();
+        return await work();
       } catch (error) {
         log.error(`publishing ${key} from ${shortLink(info.url)} failed`, error);
         throw error;
@@ -186,20 +232,20 @@ export const createShare = (deps: ShareDeps): Share => {
 
   // Every request asks the site again: the key is made of what it answers, and so is the title.
   return {
-    video: async (url, speed, file) => {
+    video: async (url, speed, file, fits = STORE_ALL) => {
       const info = await media.probe(url, file);
       const keys = videoKeys(info, speed);
       return {
         title: titleAt(info.title, speed),
-        url: await once(keys.page, info, () => uploadVideo(info, keys, speed)),
+        ...await once(keys.page, info, () => shareVideo(info, keys, speed, fits)),
       };
     },
-    gif: async (url, speed, file) => {
+    gif: async (url, speed, file, fits = STORE_ALL) => {
       const info = await media.probe(url, file);
       const key = gifKey(info, speed);
       return {
         title: titleAt(info.title, speed),
-        url: await once(key, info, () => uploadGif(info, key, speed)),
+        ...await once(key, info, () => shareGif(info, key, speed, fits)),
       };
     },
   };

@@ -1,6 +1,6 @@
 # chuckdl
 
-Discord bot (Deno + discordeno) that downloads videos with yt-dlp, or out of torrents with aria2c, and either shares them as links that embed inline in Discord (stored on Cloudflare R2) or uploads them as attachments.
+Discord bot (Deno + discordeno) that downloads videos with yt-dlp, or out of torrents with aria2c, and uploads them as attachments when Discord takes them, or else shares them as links that embed inline in Discord (stored on Cloudflare R2).
 
 ## Commands
 

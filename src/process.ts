@@ -1,7 +1,8 @@
 /** Running external programs and scoping temporary directories. */
 
-import { dirname, join } from '@std/path';
+import { basename, dirname, join } from '@std/path';
 import { span } from './format.ts';
+import type { Attachment } from './types.ts';
 
 export type RunOptions = Readonly<{
   /** The program is killed, and the run rejects, once it has taken this long. */
@@ -83,6 +84,15 @@ export const withTempDir = async <T>(use: (dir: string) => Promise<T>): Promise<
     await Deno.remove(dir, { recursive: true }).catch(() => {});
   }
 };
+
+/**
+ * The file at `path` read into memory under its own name: what is posted as a file is sent
+ * after the temporary directory it was made in is gone.
+ */
+export const attachmentOf = async (path: string): Promise<Attachment> => ({
+  name: basename(path),
+  blob: new Blob([await Deno.readFile(path)]),
+});
 
 /** Where `withTempDir` makes its directories. Asked by making one, so the two can never disagree. */
 const tempRoot = async (): Promise<string> => {

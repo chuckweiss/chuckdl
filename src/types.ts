@@ -126,30 +126,42 @@ export type Store = Readonly<{
   url: (key: string) => string;
 }>;
 
-/** Something in the store, ready to post. */
-export type Published = Readonly<{
-  title: string;
-  /** The link to post, which Discord shows inline. */
-  url: string;
-}>;
+/** A finished file held in memory, so that it outlives the directory it was made in. */
+export type Attachment = Readonly<{ name: string; blob: Blob }>;
 
 /**
- * Publishing to the store, so that what gets posted is a link and nothing depends on how much
- * Discord lets a bot upload. Concurrent calls for the same video share one download.
+ * Whether a finished file of `bytes` is to be posted as a file. Asked when the file is
+ * finished and not before: the answer can change while it is being made.
+ */
+export type Fits = (bytes: number) => boolean;
+
+/**
+ * What sharing came to: a link to it in the store, which Discord shows inline, or the file
+ * itself, which is then not in the store.
+ */
+export type Shared =
+  & Readonly<{ title: string }>
+  & (Readonly<{ url: string }> | Readonly<{ file: Attachment }>);
+
+/**
+ * Sharing whatever its size: what `fits` takes is handed back to be posted as a file, and the
+ * rest goes to the store and is posted as a link, so that nothing depends on how much Discord
+ * lets a bot upload. Without `fits` everything is stored. What is already in the store is
+ * linked without asking. Concurrent calls for the same video share one download, and with it
+ * the answer `fits` gave the first of them.
  */
 export type Share = Readonly<{
   /**
-   * Makes sure the video at `url` playing at `speed`, its poster and its page are in the store.
-   * The link is the page: Discord plays the video from it, and a browser shows it with a
+   * The video at `url` playing at `speed`. Stored, it is a video, its poster and its page, and
+   * the link is the page: Discord plays the video from it, and a browser shows it with a
    * download link. Each speed is stored as a video of its own. `file` picks one video out of
    * a torrent, as for `Media.probe`.
    */
-  video: (url: string, speed: number, file?: string) => Promise<Published>;
+  video: (url: string, speed: number, file?: string, fits?: Fits) => Promise<Shared>;
   /**
-   * Makes sure the animation of the video at `url` playing at `speed` is in the store. The
-   * link is the AVIF itself.
+   * The animation of the video at `url` playing at `speed`. Stored, the link is the AVIF itself.
    */
-  gif: (url: string, speed: number, file?: string) => Promise<Published>;
+  gif: (url: string, speed: number, file?: string, fits?: Fits) => Promise<Shared>;
 }>;
 
 export type Logger = Readonly<{
