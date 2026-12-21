@@ -141,6 +141,31 @@ Deno.test({
         });
 
         await t.step(
+          'tied to an address of this machine, it is fetched from that address',
+          async () => {
+            // Its own instance, so the torrent file is fetched again, this time from that address.
+            const bound = createTorrents({ trackers: [], adapter: LOOPBACK });
+            const info = await bound.probe(`${origin}/clip.torrent`);
+            await withTempDir(async (dir) => {
+              const path = await bound.download(info, join(dir, 'source'));
+              assertEquals(await Deno.readFile(path), CLIP.data);
+            });
+          },
+        );
+
+        await t.step('tied to an adapter that is not there, nothing is fetched', async () => {
+          const gone = createTorrents({ trackers: [], adapter: 'No Such Adapter' });
+          const { infoHash } = await parseTorrent(clip);
+          for (const url of [`${origin}/clip.torrent`, `magnet:?xt=urn:btih:${infoHash}`]) {
+            await assertRejects(
+              () => gone.probe(url),
+              Error,
+              'the network adapter "No Such Adapter" only, and it is not connected',
+            );
+          }
+        });
+
+        await t.step(
           'a link to something that is no torrent file is refused in words',
           async () => {
             served.set('/page.torrent', new TextEncoder().encode('<!DOCTYPE html><p>Sign in'));

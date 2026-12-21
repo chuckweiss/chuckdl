@@ -45,6 +45,7 @@ Deno.test('blank and whitespace-only values count as unset', () => {
     VIDEO_CODEC: '',
     LOG_FILE: '',
     BROWSER_PROFILE: ' ',
+    TORRENT_ADAPTER: ' ',
     R2_BUCKET: ' ',
   });
   assertEquals(config, {
@@ -59,6 +60,8 @@ Deno.test('every variable is read', () => {
     BROWSER_PROFILE: 'firefox',
     VIDEO_CODEC: 'H264',
     LOG_FILE: 'C:\\logs\\bot.log',
+    // A name as Windows spells it, spaces and all.
+    TORRENT_ADAPTER: ' Wi-Fi 4 ',
     ...R2,
     VIDEO_ORIGIN: 'https://pub-123.r2.dev/',
   });
@@ -66,6 +69,7 @@ Deno.test('every variable is read', () => {
     discordToken: TOKEN,
     media: { codec: 'h264', cookiesFromBrowser: 'firefox' },
     share: { ...R2_CONFIG, videoOrigin: 'https://pub-123.r2.dev' },
+    torrentAdapter: 'Wi-Fi 4',
   });
 });
 

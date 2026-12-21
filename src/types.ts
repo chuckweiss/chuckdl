@@ -191,4 +191,6 @@ export type Config = Readonly<{
   discordToken: string;
   media: MediaOptions;
   share?: ShareConfig;
+  /** The one network adapter torrents may use, by its name or its address. */
+  torrentAdapter?: string;
 }>;

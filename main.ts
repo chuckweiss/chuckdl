@@ -8,7 +8,7 @@ import { createMedia } from './src/media.ts';
 import { sweepTempDirs } from './src/process.ts';
 import { createR2Store } from './src/r2.ts';
 import { createShare } from './src/share.ts';
-import { createTorrents, PUBLIC_TRACKERS } from './src/torrent.ts';
+import { adapterAddress, createTorrents, PUBLIC_TRACKERS } from './src/torrent.ts';
 import type { Logger } from './src/types.ts';
 import { selfUpdate } from './src/ytdlp.ts';
 
@@ -36,6 +36,17 @@ const sweepStaleTempDirs = async (log: Logger): Promise<void> => {
   }
 };
 
+/** Said at start-up, so that a misspelled adapter shows in the log before the first torrent does. */
+const reportTorrentAdapter = (adapter: string | undefined, log: Logger): void => {
+  if (adapter === undefined) return;
+  try {
+    const address = adapterAddress(adapter, Deno.networkInterfaces());
+    log.info(`torrents go through the network adapter "${adapter}" only, now at ${address}`);
+  } catch (error) {
+    log.warn(`${userMessage(error)} Torrents are refused until it is.`);
+  }
+};
+
 const env = Deno.env.toObject();
 // First of all, so that everything after it, a bad configuration included, has somewhere to be reported.
 const log = createLogger(logFilePath(env));
@@ -58,7 +69,8 @@ try {
   const config = loadConfig(env);
   await sweepStaleTempDirs(log);
 
-  const torrents = createTorrents({ trackers: PUBLIC_TRACKERS });
+  reportTorrentAdapter(config.torrentAdapter, log);
+  const torrents = createTorrents({ trackers: PUBLIC_TRACKERS, adapter: config.torrentAdapter });
   const media = createMedia(config.media, torrents, log);
   const share = config.share && createShare({
     media,

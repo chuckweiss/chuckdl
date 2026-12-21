@@ -52,6 +52,18 @@ export type Torrent = Readonly<{
 export type TorrentDeps = Readonly<{
   /** Trackers asked about every torrent that is not private. */
   trackers: readonly string[];
+  /**
+   * The one network adapter torrents may use, by its name or by its address: the one a VPN
+   * is behind. Without it they leave the PC the way everything else does.
+   */
+  adapter?: string;
+}>;
+
+/** One address of one of this PC's network adapters, as `Deno.networkInterfaces` lists them. */
+export type AdapterAddress = Readonly<{
+  name: string;
+  family: 'IPv4' | 'IPv6';
+  address: string;
 }>;
 
 /**
@@ -353,15 +365,39 @@ export const videoOf = (info: VideoInfo, torrent: Torrent): TorrentFile => {
 export const fileName = (torrent: Torrent, video: TorrentFile): string =>
   `${EXTRACTOR}-${torrent.infoHash.slice(0, 12)}-${video.index}.${extensionOf(video.path)}`;
 
+/** What Windows gives an adapter that asked for an address and got no answer. It leads nowhere. */
+const SELF_ASSIGNED = '169.254.';
+
+/**
+ * Pure. The address torrents are tied to: the IPv4 address of the adapter named, or the
+ * address itself when this PC has it. Throws when that adapter is not connected: the point
+ * of naming one is that a torrent never goes out by another.
+ */
+export const adapterAddress = (adapter: string, addresses: readonly AdapterAddress[]): string => {
+  const wanted = adapter.toLowerCase();
+  const found = addresses.find(({ name, family, address }) =>
+    family === 'IPv4' && !address.startsWith(SELF_ASSIGNED) &&
+    (name.toLowerCase() === wanted || address === wanted)
+  );
+  if (found) return found.address;
+  throw new Error(
+    `Torrents are set to go through the network adapter "${adapter}" only, and it is not connected.`,
+  );
+};
+
 /**
  * Shared by every invocation.
  *
  * `--no-conf`: the arguments built here are the whole story, whatever is in the user's aria2.conf.
+ * `--bt-force-encryption`: peers are talked to through the protocol's encrypted handshake or
+ * not at all, so whoever carries the traffic cannot read what is exchanged. A peer that only
+ * speaks in the clear is passed over. It hides nothing from the peers themselves.
  * The rest keep it quiet: on success it prints nothing, and what it prints otherwise is why,
  * in plain text that can be passed on.
  */
 const BASE_ARGS: readonly string[] = [
   '--no-conf',
+  '--bt-force-encryption=true',
   '--enable-color=false',
   '--summary-interval=0',
   '--show-console-readout=false',
@@ -370,12 +406,25 @@ const BASE_ARGS: readonly string[] = [
 ];
 
 /**
+ * Pure. Arguments that tie every socket aria2c opens to one address of this PC. Windows sends
+ * what is bound to an adapter's address out of that adapter and no other, so a torrent tied to
+ * the adapter a VPN is behind cannot leave by the ordinary one. Seen on 2026-12-21: tied to an
+ * address that leads nowhere it reached no tracker, DHT node, peer or web seed, and tied to
+ * one this PC does not have it would not start. IPv6 goes with it, since an IPv4 address says
+ * nothing about where IPv6 would leave.
+ */
+const boundArgs = (address: string | undefined): string[] =>
+  address === undefined ? [] : [`--interface=${address}`, '--disable-ipv6=true'];
+
+/**
  * Pure. Arguments that fetch a torrent's file list from the peers sharing it, save it in
  * `dir` as `<info hash>.torrent`, and download nothing else. `magnet` is built here from a
- * parsed link, so it always starts `magnet:` and can never be read as an option.
+ * parsed link, so it always starts `magnet:` and can never be read as an option. `address` is
+ * the one of this PC that every connection is made from, when torrents are tied to an adapter.
  */
-export const metadataArgs = (magnet: string, dir: string): string[] => [
+export const metadataArgs = (magnet: string, dir: string, address?: string): string[] => [
   ...BASE_ARGS,
+  ...boundArgs(address),
   '--bt-metadata-only=true',
   '--bt-save-metadata=true',
   `--dir=${dir}`,
@@ -393,6 +442,8 @@ export type DownloadJob = Readonly<{
   name: string;
   /** Trackers to ask besides the torrent's own. */
   trackers: readonly string[];
+  /** The address of this PC every connection is made from, when torrents are tied to an adapter. */
+  address?: string;
 }>;
 
 /**
@@ -405,6 +456,7 @@ export type DownloadJob = Readonly<{
  */
 export const downloadArgs = (job: DownloadJob): string[] => [
   ...BASE_ARGS,
+  ...boundArgs(job.address),
   `--dir=${job.dir}`,
   `--select-file=${job.index}`,
   `--index-out=${job.index}=${job.name}`,
@@ -445,19 +497,8 @@ export const downloadFailure = (outcome: Outcome): string => {
   return crashed(outcome);
 };
 
-/** A `.torrent` file from the web, refused past the size any real one has. */
-const fetchTorrentFile = async (url: string): Promise<Uint8Array> => {
-  const href = parseHttpUrl(url);
-  if (href === undefined) throw new Error(`Not an http(s) URL: ${url}`);
-  const response = await fetch(href, { signal: AbortSignal.timeout(FETCH_TIMEOUT) })
-    .catch((cause) => {
-      throw new Error('The torrent file could not be fetched.', { cause });
-    });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`The torrent file could not be fetched: the site answered ${response.status}.`);
-  }
-
+/** The whole body of a response, refused past the size any real torrent file has. */
+const torrentBody = async (response: Response): Promise<Uint8Array> => {
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of response.body ?? []) {
@@ -475,10 +516,43 @@ const fetchTorrentFile = async (url: string): Promise<Uint8Array> => {
   return whole;
 };
 
-export const createTorrents = ({ trackers }: TorrentDeps): Torrents => {
+/**
+ * A `.torrent` file from the web. Fetched from `address` when torrents are tied to an adapter:
+ * the site a torrent file sits on learns who took it, as much as any peer does.
+ */
+const fetchTorrentFile = async (url: string, address?: string): Promise<Uint8Array> => {
+  const href = parseHttpUrl(url);
+  if (href === undefined) throw new Error(`Not an http(s) URL: ${url}`);
+
+  const client = address === undefined
+    ? undefined
+    : Deno.createHttpClient({ localAddress: address });
+  try {
+    const response = await fetch(href, { client, signal: AbortSignal.timeout(FETCH_TIMEOUT) })
+      .catch((cause) => {
+        throw new Error('The torrent file could not be fetched.', { cause });
+      });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(
+        `The torrent file could not be fetched: the site answered ${response.status}.`,
+      );
+    }
+    return await torrentBody(response);
+  } finally {
+    client?.close();
+  }
+};
+
+export const createTorrents = ({ trackers, adapter }: TorrentDeps): Torrents => {
   // A torrent file by the link it came from. Probing and downloading both need it, and from a
   // magnet link it takes seconds to minutes to arrive, so it is fetched once for the two.
   const torrentFiles = createMemo<Uint8Array>({ ttlMs: HOUR, errorTtlMs: MINUTE, maxEntries: 50 });
+
+  // Looked up before every use and never kept: an adapter's address changes, and one that has
+  // dropped must stop the next torrent rather than be remembered as it was.
+  const address = (): string | undefined =>
+    adapter === undefined ? undefined : adapterAddress(adapter, Deno.networkInterfaces());
 
   const aria2c = (args: readonly string[], timeoutMs: number): Promise<Outcome> =>
     execute(ARIA2C, args, { timeoutMs }).catch((cause) => {
@@ -488,21 +562,24 @@ export const createTorrents = ({ trackers }: TorrentDeps): Torrents => {
       });
     });
 
-  const fetchMetadata = (magnet: Magnet): Promise<Uint8Array> =>
+  const fetchMetadata = (magnet: Magnet, from: string | undefined): Promise<Uint8Array> =>
     withTempDir(async (dir) => {
       const outcome = await aria2c(
-        metadataArgs(fetchedMagnet(magnet, trackers), dir),
+        metadataArgs(fetchedMagnet(magnet, trackers), dir, from),
         METADATA_TIMEOUT,
       );
       if (!outcome.success) throw new Error(metadataFailure(outcome));
       return await Deno.readFile(join(dir, `${magnet.infoHash}.torrent`));
     });
 
-  const torrentFile = (url: string): Promise<Uint8Array> =>
-    torrentFiles(url, () => {
+  const torrentFile = async (url: string): Promise<Uint8Array> => {
+    // Outside the memo, which would go on answering "not connected" for a minute after it is.
+    const from = address();
+    return await torrentFiles(url, () => {
       const magnet = parseMagnet(url);
-      return magnet ? fetchMetadata(magnet) : fetchTorrentFile(url);
+      return magnet ? fetchMetadata(magnet, from) : fetchTorrentFile(url, from);
     });
+  };
 
   return {
     probe: async (url, file) => {
@@ -529,6 +606,7 @@ export const createTorrents = ({ trackers }: TorrentDeps): Torrents => {
           index: video.index,
           name,
           trackers: torrent.isPrivate ? [] : trackers,
+          address: address(),
         }),
         DOWNLOAD_TIMEOUT,
       );

@@ -98,12 +98,26 @@ Measured on a 3:33 music video: `speed: 2` took 16 seconds, two of them the enco
 - **Size.** A torrent has one rendition, so the whole file comes down before any of it is made smaller, and nothing says how long it plays until then. A two-hour film ends up at 360p like any other two-hour video. A video over 20 GB is refused before anything is fetched.
 - **Time.** Discord takes the answer to a command for 15 minutes. When a torrent needs longer, the reply says so after 14, and the work carries on. What it makes is stored whatever its size, so run the same command again and it answers with the link as soon as it is ready. With `as: file` nothing is stored and a file cannot be sent late, so something that big needs `as: link`.
 - **Finding it.** The bot asks four open trackers first, then the link's own, and the DHT throughout. Old links name trackers that are long dead, and aria2c asks one at a time, waiting 17 seconds on each that does not answer. A torrent marked private is only ever asked about at its own tracker.
-- **Sharing.** aria2c stops the moment the video is whole: it does not stay to seed. While it downloads it uploads to other peers, as the protocol has it, at 1 MB/s at most. Like any torrent client it shows the PC's address to everyone else on the torrent.
+- **Sharing.** aria2c stops the moment the video is whole: it does not stay to seed. While it downloads it uploads to other peers, as the protocol has it, at 1 MB/s at most.
+- **Privacy.** Peers are talked to through the protocol's encrypted handshake or not at all, so whoever carries the traffic cannot read what is exchanged. That is all encryption does. Like any torrent client the bot shows the PC's address to everyone else on the torrent, and what it asks of trackers and the DHT names the torrent in the clear. Hiding the address takes a VPN: see [Torrents through a VPN](#torrents-through-a-vpn).
 - **Not done.** Subtitles are dropped, and so is every audio track but the first. A torrent of the newer kind only (BitTorrent v2, no v1 hash) cannot be fetched.
 
 A torrent's own file names never reach the disk: the download is saved under a name made of its hash, and everything else aria2c writes stays in a temp directory that is removed afterwards.
 
 Measured on the Blender Foundation's open films: Sintel (129 MB, 15 minutes of H.264) took 22 seconds from a magnet link whose own trackers were dead, kept as it was. Big Buck Bunny (276 MB of 1080p) took 31 seconds, 14 of them the encode to 720p, and came out at 93 MB.
+
+### Torrents through a VPN
+
+`TORRENT_ADAPTER` names the one network adapter torrents may use, by its name as Windows lists it (`Get-NetAdapter`, for example `Wi-Fi 4`) or by its address. Every connection aria2c makes is then bound to that adapter's address: trackers, the DHT, peers and web seeds. So is the bot's own fetch of a `.torrent` file. Windows sends what is bound to an adapter out of that adapter and no other, and while the adapter is not connected the bot refuses torrents instead of going out another way. The log says at start-up which address that is. Everything else the bot does (Discord, yt-dlp, R2) goes the ordinary way.
+
+The setting only chooses the way out. What makes it private is a VPN behind that adapter:
+
+- **A VPN on the router.** A rule by website cannot catch a torrent, whose peers are home connections anywhere, so the router has to go by where the traffic comes from. Give the PC a second adapter on the network (its Wi-Fi card beside the cable, or a USB Ethernet adapter), which the router sees as a second device. Have the router send everything from that device through its VPN, with the rule's kill switch on, so that it drops the traffic when the VPN is down rather than sending it out directly.
+- **A VPN app on the PC**, when it has an adapter of its own and leaves the rest of the PC's traffic alone.
+
+To see what the world sees through an adapter, ask from its address: `curl.exe --interface 192.168.0.70 https://api.ipify.org` prints the public address. It has to be the VPN's, and with the VPN switched off it has to print nothing.
+
+Not covered: looking up a tracker's name, which goes to the PC's usual DNS server, and IPv6, which is off for a torrent that is tied to an adapter.
 
 ### Any other link
 
