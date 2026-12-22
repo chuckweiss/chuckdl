@@ -5,10 +5,13 @@ import { ApplicationCommandOptionTypes, type InteractionCallbackData } from 'dis
 import { uploadBudget } from './budget.ts';
 import {
   answerDl,
+  answerRetry,
   ASSUMED_UPLOAD_LIMIT,
-  type BotDeps,
   type CommandData,
   commandsFor,
+  createRetries,
+  type DlDeps,
+  type DlRequest,
   failureReply,
   isTooLarge,
   isTransient,
@@ -17,7 +20,11 @@ import {
   linkText,
   parseRequest,
   readsEveryMessage,
+  replacing,
   type Responder,
+  retryButton,
+  retryIdOf,
+  SPENT_BUTTON,
   startRetrying,
   tooLargeReply,
   uploadLimitOf,
@@ -353,12 +360,19 @@ const fakeShare: Share = {
   gif: () => Promise.resolve({ title: 'Cat', url: 'https://v.example.com/gif/x-a.avif' }),
 };
 
-const deps = (recorded: Recorded, media: Media, share?: Share): BotDeps => ({
-  token: 'unused',
+const deps = (recorded: Recorded, media: Media, share?: Share): DlDeps => ({
   media,
   share,
   log: fakeLog(recorded),
+  retries: createRetries(),
 });
+
+/** The id the button of a reply carries, if the reply has one. */
+const buttonOf = (reply: InteractionCallbackData | undefined): string | undefined => {
+  const [row] = reply?.components ?? [];
+  const [button] = row !== undefined && 'components' in row ? row.components : [];
+  return button !== undefined && 'customId' in button ? retryIdOf(button.customId) : undefined;
+};
 
 const fresh = (): Recorded => ({ calls: [], edits: [], errors: [] });
 
@@ -736,7 +750,7 @@ Deno.test('answerDl: a speed out of range is answered privately without download
 
 Deno.test('answerDl: the log says what speed was asked for, and nothing of the usual one', async () => {
   const lines: string[] = [];
-  const logged = (recorded: Recorded): BotDeps => ({
+  const logged = (recorded: Recorded): DlDeps => ({
     ...deps(recorded, fakeMedia(1), fakeShare),
     log: { info: (message) => void lines.push(message), warn: () => {}, error: () => {} },
   });
@@ -914,4 +928,126 @@ Deno.test('readsEveryMessage goes by either of the two message-content flags', (
     [(1 << 19) | (1 << 23), true],
   ];
   for (const [flags, expected] of cases) assertEquals(readsEveryMessage(flags), expected);
+});
+
+Deno.test('createRetries: a request is kept under an id and handed back once', () => {
+  const ids = ['a', 'b', 'c'];
+  const retries = createRetries(2, () => ids.shift() ?? 'none');
+  const request = (url: string): DlRequest => ({ url, mode: 'link', speed: 1 });
+
+  assertEquals(retries.keep(request('https://x.com/1')), 'a');
+  assertEquals(retries.take('a'), request('https://x.com/1'));
+  // The button is spent with the press.
+  assertEquals(retries.take('a'), undefined);
+  assertEquals(retries.take('never kept'), undefined);
+});
+
+Deno.test('createRetries: the oldest make way once there are too many', () => {
+  const ids = ['a', 'b', 'c'];
+  const retries = createRetries(2, () => ids.shift() ?? 'none');
+  for (const url of ['https://x.com/1', 'https://x.com/2', 'https://x.com/3']) {
+    retries.keep({ url, mode: 'link', speed: 1 });
+  }
+
+  assertEquals(retries.take('a'), undefined);
+  assertEquals(retries.take('b')?.url, 'https://x.com/2');
+  assertEquals(retries.take('c')?.url, 'https://x.com/3');
+});
+
+Deno.test('retryButton and retryIdOf: a button carries an id, and only such a button gives one back', () => {
+  assertEquals(buttonOf({ components: retryButton('abc') }), 'abc');
+  assertEquals(retryIdOf('retry:abc'), 'abc');
+  assertEquals(retryIdOf('something else'), undefined);
+  assertEquals(retryIdOf(undefined), undefined);
+  // Discord takes 100 characters, and an id is a UUID.
+  const [row] = retryButton(crypto.randomUUID());
+  assert(JSON.stringify(row).includes('Try again'));
+  assert(`retry:${crypto.randomUUID()}`.length <= 100);
+});
+
+Deno.test('replacing: names what an edit would otherwise leave of the message before', () => {
+  // A file: the text, the button and the switched-off embeds of the failure all have to go.
+  assertEquals(replacing({ files: [] }), { files: [], content: '', components: [], flags: 0 });
+  // A failure: what it says and carries stays as it is.
+  const failed = { content: 'Failed', flags: 4, components: retryButton('abc') };
+  assertEquals(replacing(failed), failed);
+  // A link: `flags: undefined` must not survive as "leave the flags alone".
+  assertEquals(replacing({ content: '[Cat](https://v.example.com)', flags: undefined }).flags, 0);
+});
+
+Deno.test('answerDl: a failure is answered with a button, and pressing it does the same again', async () => {
+  const recorded = fresh();
+  let tries = 0;
+  const media: Media = {
+    ...fakeMedia(1),
+    probe: () => {
+      tries += 1;
+      return tries === 1
+        ? Promise.reject(new Error('x.com did not answer'))
+        : Promise.resolve(INFO);
+    },
+  };
+  const all = deps(recorded, media);
+  const asked: number[] = [];
+  const watching: Media = {
+    ...media,
+    video: (info, dir, budget, speed) => {
+      asked.push(speed);
+      return media.video(info, dir, budget, speed);
+    },
+  };
+
+  await answerDl(
+    { ...all, media: watching },
+    fakeResponder(recorded),
+    dl('https://x.com/a', 'file', 2),
+  );
+  const id = buttonOf(recorded.edits[0]);
+  assert(id !== undefined, 'the failure carries a button');
+  assertStringIncludes(recorded.edits[0]?.content ?? '', 'x.com did not answer');
+
+  await answerRetry({ ...all, media: watching }, fakeResponder(recorded), id);
+  assertEquals(recorded.calls, ['defer', 'edit', 'defer', 'edit']);
+  // The same request: the mode and the speed asked for the first time.
+  assertEquals(asked, [2]);
+  assertEquals(recorded.edits[1]?.files?.length, 1);
+  assertEquals(buttonOf(recorded.edits[1]), undefined);
+  assertEquals(recorded.errors.length, 1);
+});
+
+Deno.test('answerRetry: a second failure is answered with a new button', async () => {
+  const recorded = fresh();
+  const all = deps(recorded, fakeMedia(1));
+
+  await answerDl(all, fakeResponder(recorded), dl('https://x.com/a', 'gif'));
+  const first = buttonOf(recorded.edits[0]);
+  assert(first !== undefined);
+  await answerRetry(all, fakeResponder(recorded), first);
+  const second = buttonOf(recorded.edits[1]);
+
+  assert(second !== undefined && second !== first);
+  assertStringIncludes(recorded.edits[1]?.content ?? '', 'no gif for you');
+  assertEquals(all.retries.take(first), undefined);
+  assertEquals(all.retries.take(second)?.mode, 'gif');
+});
+
+Deno.test('answerRetry: a button that is spent or forgotten says so privately, and nothing is done', async () => {
+  const recorded = fresh();
+  const media: Media = { ...fakeMedia(1), probe: () => Promise.reject(new Error('must not run')) };
+
+  await answerRetry(deps(recorded, media), fakeResponder(recorded), 'kept before a restart');
+  assertEquals(recorded.calls, [`private: ${SPENT_BUTTON}`]);
+  assertEquals(recorded.errors, []);
+});
+
+Deno.test('answerDl: a file Discord refuses for its size gets no button, since it would be refused again', async () => {
+  const recorded = fresh();
+  const tooLarge = new Error('Request Entity Too Large', { cause: { status: 413 } });
+  await answerDl(
+    deps(recorded, fakeMedia(1)),
+    fakeResponder(recorded, (data) => data.files ? tooLarge : undefined),
+    dl('https://x.com/a', 'file'),
+  );
+  assertEquals(buttonOf(recorded.edits.at(-1)), undefined);
+  assertEquals(recorded.edits.at(-1)?.content, tooLargeReply(false));
 });

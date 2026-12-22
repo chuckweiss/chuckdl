@@ -30,6 +30,8 @@ An encode is made for speed, not looks: at most 720p (the cap is on the shorter 
 
 When yt-dlp fails, it is run again: three tries in all, 2 and then 4 seconds apart, each failure a warning in the log. Most failures are the network's and pass by themselves, such as a connection that hung or a name that did not resolve for a moment. The price is that a final answer comes later: a post with no video in it, or a video that is gone, takes about 15 seconds to say so. No new try is started once a minute and a half has gone by. A failure is not remembered, so running the command again is always a new attempt.
 
+A reply that says a download failed has a **Try again** button under it. Anyone who sees the reply can press it: the message says "Trying again…" and then becomes the video, or the failure once more with a new button. A button works once, and not after the bot has been restarted, in which case it says so to whoever pressed it. There is none under a file Discord refused for its size, which it would refuse again.
+
 ### File or link
 
 With R2 configured, `link` and `gif` post the file itself whenever Discord takes it, and use R2 only for what is too big. The video is made the same either way, sized as the next section says, and the finished file is weighed against the upload limit Discord states with the command (see [what Discord takes as a file](#sizes-what-discord-takes-as-a-file)). One that fits is uploaded and never stored. One that does not is stored and linked.
@@ -305,32 +307,32 @@ Manual experiments in Discord:
 
 ## How it is put together
 
-| Module           | Role                                                                    |
-| ---------------- | ----------------------------------------------------------------------- |
-| `main.ts`        | Wiring: reads env, builds everything, starts the bot                    |
-| `src/config.ts`  | Environment variables to a typed `Config`                               |
-| `src/log.ts`     | Console and file logger                                                 |
-| `src/process.ts` | Run a program without a shell, with a deadline; scoped temp directories |
-| `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs, private networks |
-| `src/format.ts`  | Time units; sizes, durations and error messages as text, cut to length  |
-| `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
-| `src/retry.ts`   | Trying again, failing with the last attempt's own error                 |
-| `src/speed.ts`   | What a playback speed may be, and how it is written                     |
-| `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                    |
-| `src/bencode.ts` | Reading bencode, which a torrent file is written in                     |
-| `src/torrent.ts` | Magnet links and torrent files, which video to take, aria2c             |
-| `src/avif.ts`    | What Discord animates, and the plan and ffmpeg arguments for an AVIF    |
-| `src/budget.ts`  | The sizes Discord plays and takes, and what a video may spend to fit    |
-| `src/ffmpeg.ts`  | ffprobe, encode planning, ffmpeg argument lists                         |
-| `src/media.ts`   | The download-then-encode pipeline, running yt-dlp again when it fails   |
-| `src/memo.ts`    | Single-flight cache that de-duplicates concurrent work                  |
-| `src/r2.ts`      | R2 storage over the S3 API                                              |
-| `src/share.ts`   | Download once: hand back what fits as a file, publish the rest          |
-| `src/room.ts`    | Which stored videos go, oldest first, when a new one would not fit      |
-| `src/pages.ts`   | The HTML page a link points at                                          |
-| `src/chat.ts`    | Claude: what it is told and asked, and what is made of its answer       |
-| `src/mention.ts` | Answering a mention: the channel as lines, the answer as messages       |
-| `src/bot.ts`     | The `/dl` command, and the wiring of mentions                           |
-| `src/types.ts`   | Shared domain types                                                     |
+| Module           | Role                                                                         |
+| ---------------- | ---------------------------------------------------------------------------- |
+| `main.ts`        | Wiring: reads env, builds everything, starts the bot                         |
+| `src/config.ts`  | Environment variables to a typed `Config`                                    |
+| `src/log.ts`     | Console and file logger                                                      |
+| `src/process.ts` | Run a program without a shell, with a deadline; scoped temp directories      |
+| `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs, private networks      |
+| `src/format.ts`  | Time units; sizes, durations and error messages as text, cut to length       |
+| `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                      |
+| `src/retry.ts`   | Trying again, failing with the last attempt's own error                      |
+| `src/speed.ts`   | What a playback speed may be, and how it is written                          |
+| `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                         |
+| `src/bencode.ts` | Reading bencode, which a torrent file is written in                          |
+| `src/torrent.ts` | Magnet links and torrent files, which video to take, aria2c                  |
+| `src/avif.ts`    | What Discord animates, and the plan and ffmpeg arguments for an AVIF         |
+| `src/budget.ts`  | The sizes Discord plays and takes, and what a video may spend to fit         |
+| `src/ffmpeg.ts`  | ffprobe, encode planning, ffmpeg argument lists                              |
+| `src/media.ts`   | The download-then-encode pipeline, running yt-dlp again when it fails        |
+| `src/memo.ts`    | Single-flight cache that de-duplicates concurrent work                       |
+| `src/r2.ts`      | R2 storage over the S3 API                                                   |
+| `src/share.ts`   | Download once: hand back what fits as a file, publish the rest               |
+| `src/room.ts`    | Which stored videos go, oldest first, when a new one would not fit           |
+| `src/pages.ts`   | The HTML page a link points at                                               |
+| `src/chat.ts`    | Claude: what it is told and asked, and what is made of its answer            |
+| `src/mention.ts` | Answering a mention: the channel as lines, the answer as messages            |
+| `src/bot.ts`     | The `/dl` command, the button under a failed one, and the wiring of mentions |
+| `src/types.ts`   | Shared domain types                                                          |
 
 The code is functional, in the style of discordeno: no classes, and each stateful piece is a `createX(deps)` factory that returns a readonly record of functions. Modules depend on the shared types in `src/types.ts`, not on each other's internals, and decisions are pure functions tested next to the code. See `CLAUDE.md` for the full conventions.

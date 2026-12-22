@@ -1,6 +1,7 @@
 /**
  * The Discord side: one `/dl` slash command, answered by downloading a video and attaching
  * it or its animation, or linking to it when it is too big to attach and link sharing is set up.
+ * A download that failed is answered with a button that asks for it again.
  * And, when a chat model is set up, messages that mention the bot, answered by it.
  *
  * The command definition, request parsing and reply text are data and plain functions;
@@ -12,6 +13,7 @@ import {
   ApplicationCommandOptionTypes,
   ApplicationCommandTypes,
   ApplicationFlags,
+  ButtonStyles,
   createBot,
   createDesiredPropertiesObject,
   type CreateSlashApplicationCommand,
@@ -20,6 +22,7 @@ import {
   Intents,
   type InteractionCallbackData,
   InteractionTypes,
+  MessageComponentTypes,
   MessageFlags,
 } from 'discordeno';
 import { uploadBudget } from './budget.ts';
@@ -71,13 +74,31 @@ export type CommandData = Readonly<{
 }>;
 
 /**
+ * Requests that failed, kept so that the button under the failure can ask for them again. A
+ * button carries 100 characters, which is less than many a link is long, so it carries an id
+ * and the request waits here. A restart forgets them, and their buttons say so when pressed.
+ */
+export type Retries = Readonly<{
+  /** Keeps `request` and resolves to the id its button carries. */
+  keep: (request: DlRequest) => string;
+  /** The request `id` stands for, once: the button is spent with the press. */
+  take: (id: string) => DlRequest | undefined;
+}>;
+
+/** What answering a `/dl`, or a press of the button under a failed one, works with. */
+export type DlDeps = Pick<BotDeps, 'media' | 'share' | 'log'> & Readonly<{ retries: Retries }>;
+
+/**
  * The slice of a discordeno interaction that answering `/dl` needs, so the whole flow can
  * run against a fake.
  */
 export type Responder = Readonly<{
   /** The most Discord takes as one file in a reply to this interaction, in bytes. */
   uploadLimitBytes: number;
-  /** Acknowledges with a public "thinking…" message, to be replaced by `edit`. */
+  /**
+   * Acknowledges with a public message that says the work has begun, to be replaced by `edit`:
+   * Discord's "thinking…" for a command, and for a button the message it is under.
+   */
   defer: () => Promise<unknown>;
   edit: (data: InteractionCallbackData) => Promise<unknown>;
   /** Answers right away, visible only to the user who ran the command. */
@@ -320,6 +341,66 @@ export const tooLargeReply = (canShare: boolean): string =>
   'That video is too big for Discord to accept as a file here.' +
   (canShare ? ` Try \`as: ${MODE_LABELS.link}\` instead.` : '');
 
+/** Most failures kept for their buttons. The oldest go first, and few are ever pressed. */
+const RETRIES_KEPT = 500;
+
+export const createRetries = (
+  most: number = RETRIES_KEPT,
+  newId: () => string = () => crypto.randomUUID(),
+): Retries => {
+  // A Map iterates in insertion order, so its first key is the oldest.
+  const kept = new Map<string, DlRequest>();
+  return {
+    keep: (request) => {
+      const id = newId();
+      kept.set(id, request);
+      for (const oldest of kept.keys()) {
+        if (kept.size <= most) break;
+        kept.delete(oldest);
+      }
+      return id;
+    },
+    take: (id) => {
+      const request = kept.get(id);
+      kept.delete(id);
+      return request;
+    },
+  };
+};
+
+/** What marks a button as the one under a failure, in front of the id of what failed. */
+const RETRY_PREFIX = 'retry:';
+
+/** Pure. The id of the failed request a pressed button stands for, if it is such a button. */
+export const retryIdOf = (customId: string | undefined): string | undefined =>
+  customId?.startsWith(RETRY_PREFIX) ? customId.slice(RETRY_PREFIX.length) : undefined;
+
+/** Pure. One grey button, "Try again", that carries `id`. */
+export const retryButton = (id: string): NonNullable<InteractionCallbackData['components']> => [{
+  type: MessageComponentTypes.ActionRow,
+  components: [{
+    type: MessageComponentTypes.Button,
+    style: ButtonStyles.Secondary,
+    label: 'Try again',
+    customId: `${RETRY_PREFIX}${id}`,
+  }],
+}];
+
+/** What the message under a pressed button says while the work is done again. */
+export const TRYING_AGAIN = 'Trying again…';
+
+/**
+ * Pure. `reply` as it replaces a whole message. An edit changes only what it names, so what
+ * the message under a button held would stay beside the video: its text, the button, the
+ * switch that keeps a link from showing its player. Each is named here, if only as empty.
+ */
+export const replacing = (reply: InteractionCallbackData): InteractionCallbackData => ({
+  ...reply,
+  content: reply.content ?? '',
+  components: reply.components ?? [],
+  flags: reply.flags ?? 0,
+});
+
 const textMessage = (content: string, suppressEmbeds = false): InteractionCallbackData => ({
   content,
   flags: suppressEmbeds ? MessageFlags.SuppressEmbeds : undefined,
@@ -404,29 +485,69 @@ export const lateReply = ({ url, mode }: DlRequest, canShare: boolean): string =
       'again in a few minutes, and it answers as soon as it is ready.';
 };
 
+/** A request as the log names it. */
+const askedFor = ({ url, mode, speed, file }: DlRequest): string =>
+  `/dl ${mode}${atSpeed(speed)} ${shortLink(url)}` + (file === undefined ? '' : ` file "${file}"`);
+
 /**
  * Answers one `/dl`. Never rejects: discordeno does not await event handlers, so nobody
  * would be there to catch it.
  */
 export const answerDl = async (
-  deps: Pick<BotDeps, 'media' | 'share' | 'log'>,
+  deps: DlDeps,
   responder: Responder,
   data: CommandData,
   windowMs: number = ANSWER_WINDOW,
 ): Promise<void> => {
   const { log } = deps;
-  const canShare = deps.share !== undefined;
-  const parsed = parseRequest(data, canShare);
+  const parsed = parseRequest(data, deps.share !== undefined);
   if (!parsed.ok) {
     log.info(`/dl rejected: ${parsed.message}`);
     await responder.respondPrivately(textMessage(parsed.message))
       .catch((error) => log.error('Could not answer a rejected /dl', error));
     return;
   }
+  await deliver(deps, responder, parsed.request, windowMs);
+};
 
-  const { url, mode, speed, file } = parsed.request;
-  const asked = `/dl ${mode}${atSpeed(speed)} ${shortLink(url)}` +
-    (file === undefined ? '' : ` file "${file}"`);
+/** What a button says, to the one who pressed it, when what it stood for is no longer kept. */
+export const SPENT_BUTTON =
+  'That button no longer works: someone pressed it already, or the bot was restarted since. ' +
+  'Run `/dl` again.';
+
+/**
+ * Answers a press of the button under a failed `/dl` by doing the same request again, in the
+ * message the button is under. Never rejects, for the reason `answerDl` does not.
+ */
+export const answerRetry = async (
+  deps: DlDeps,
+  responder: Responder,
+  id: string,
+  windowMs: number = ANSWER_WINDOW,
+): Promise<void> => {
+  const { log } = deps;
+  const request = deps.retries.take(id);
+  if (request === undefined) {
+    log.info('a button under a failed /dl was pressed that is no longer kept');
+    await responder.respondPrivately(textMessage(SPENT_BUTTON))
+      .catch((error) => log.error('Could not answer a spent button', error));
+    return;
+  }
+  log.info(`${askedFor(request)}: asked for again by its button`);
+  await deliver(deps, responder, request, windowMs);
+};
+
+/** Does one request and answers with what came of it. Never rejects. */
+const deliver = async (
+  deps: DlDeps,
+  responder: Responder,
+  request: DlRequest,
+  windowMs: number,
+): Promise<void> => {
+  const { log, retries } = deps;
+  const canShare = deps.share !== undefined;
+  const { url, mode } = request;
+  const asked = askedFor(request);
   const started = performance.now();
   const elapsed = (): string => seconds((performance.now() - started) / SECOND);
 
@@ -435,7 +556,7 @@ export const answerDl = async (
   const window = setTimeout(() => {
     late = true;
     log.warn(`${asked}: not done after ${span(windowMs)}, which is too late to answer`);
-    responder.edit(textMessage(lateReply(parsed.request, canShare), true))
+    responder.edit(textMessage(lateReply(request, canShare), true))
       .catch((error) => log.error(`Could not say that /dl ${shortLink(url)} is late`, error));
   }, windowMs);
 
@@ -446,7 +567,7 @@ export const answerDl = async (
 
   try {
     await responder.defer();
-    const reply = await fulfil(parsed.request, deps, limit, fits);
+    const reply = await fulfil(request, deps, limit, fits);
     // Stopped before the upload, or the two would both be editing the one message.
     clearTimeout(window);
     if (late) {
@@ -458,15 +579,19 @@ export const answerDl = async (
       // as a file is made again for the store, where a link will do and there is one to give.
       if (!isTooLarge(error) || !canShare || mode === 'file') throw error;
       log.warn(`${asked}: refused as a file for its size, so it is made again and stored`);
-      await send(responder, await fulfil(parsed.request, deps, limit));
+      await send(responder, await fulfil(request, deps, limit));
     });
     log.info(`${asked}: ok in ${elapsed()}`);
   } catch (error) {
     log.error(`${asked}: failed after ${elapsed()}`, error);
     if (late) return;
-    const content = isTooLarge(error) ? tooLargeReply(canShare) : failureReply(url, error);
     // Embeds suppressed: the reply quotes the URL, and a preview of it would only be noise.
-    await responder.edit(textMessage(content, true))
+    // No button where Discord refused the file for its size: it would refuse it again.
+    const reply = isTooLarge(error) ? textMessage(tooLargeReply(canShare), true) : {
+      ...textMessage(failureReply(url, error), true),
+      components: retryButton(retries.keep(request)),
+    };
+    await responder.edit(reply)
       .catch((error) => log.error(`Could not report the failure of /dl ${shortLink(url)}`, error));
   } finally {
     clearTimeout(window);
@@ -575,16 +700,34 @@ export const createDiscordBot = (deps: BotDeps): DiscordBot => {
     return interaction;
   };
 
+  const dl: DlDeps = { ...deps, retries: createRetries() };
+
   bot.events.interactionCreate = async (interaction) => {
-    const { data } = interaction;
-    if (interaction.type !== InteractionTypes.ApplicationCommand) return;
-    if (data?.name !== COMMAND_NAME) return;
-    await answerDl(deps, {
-      uploadLimitBytes: uploadLimits.get(interaction) ?? ASSUMED_UPLOAD_LIMIT,
-      defer: () => interaction.defer(),
-      edit: (reply) => interaction.edit(reply),
-      respondPrivately: (reply) => interaction.respond(reply, { isPrivate: true }),
-    }, data);
+    const { data, type } = interaction;
+    const uploadLimitBytes = uploadLimits.get(interaction) ?? ASSUMED_UPLOAD_LIMIT;
+    const respondPrivately = (reply: InteractionCallbackData) =>
+      interaction.respond(reply, { isPrivate: true });
+
+    if (type === InteractionTypes.ApplicationCommand && data?.name === COMMAND_NAME) {
+      await answerDl(dl, {
+        uploadLimitBytes,
+        defer: () => interaction.defer(),
+        edit: (reply) => interaction.edit(reply),
+        respondPrivately,
+      }, data);
+      return;
+    }
+
+    const id = type === InteractionTypes.MessageComponent ? retryIdOf(data?.customId) : undefined;
+    if (id === undefined) return;
+    await answerRetry(dl, {
+      uploadLimitBytes,
+      // discordeno answers a press with its first edit, which changes the message the button
+      // is under, and sends the edits after that to the same message.
+      defer: () => interaction.edit(replacing(textMessage(TRYING_AGAIN))),
+      edit: (reply) => interaction.edit(replacing(reply)),
+      respondPrivately,
+    }, id);
   };
 
   if (chat) {
