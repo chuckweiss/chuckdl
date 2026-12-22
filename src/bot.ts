@@ -7,7 +7,7 @@
  * `createDiscordBot` only wires discordeno's events to them.
  */
 
-import { retry, RetryError, type RetryOptions } from '@std/async';
+import type { RetryOptions } from '@std/async';
 import {
   ApplicationCommandOptionTypes,
   ApplicationCommandTypes,
@@ -27,6 +27,7 @@ import { MESSAGE_LIMIT, MINUTE, SECOND, seconds, span, truncate, userMessage } f
 import { answerMention, HISTORY_MESSAGES, isMention, lineOf } from './mention.ts';
 import { isLocalLink, isRecord, parseHttpUrl, positive } from './narrow.ts';
 import { attachmentOf, withTempDir } from './process.ts';
+import { retrying } from './retry.ts';
 import { atSpeed, MAX_SPEED, MIN_SPEED, NORMAL_SPEED, parseSpeed } from './speed.ts';
 import { isTorrentLink, parseMagnetLink, shortLink } from './torrent.ts';
 import type { Attachment, Chat, Fits, Logger, Media, Share } from './types.ts';
@@ -361,12 +362,6 @@ const fulfil = async (
     return fileMessage(await attachmentOf(made.path));
   });
 };
-
-/** `retry`, rejecting with the last attempt's own error instead of the wrapper around it. */
-const retrying = <T>(attempt: () => Promise<T>, options: RetryOptions): Promise<T> =>
-  retry(attempt, options).catch((error) => {
-    throw error instanceof RetryError ? error.cause : error;
-  });
 
 /**
  * Big uploads occasionally fail midway, so an attachment gets a few tries with backoff.

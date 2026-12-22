@@ -343,6 +343,21 @@ Deno.test('share: a failed publish rejects for its waiters and is logged once', 
   ]);
 });
 
+Deno.test('share: a publish the network failed is not remembered, so the next ask tries again', async () => {
+  const timedOut =
+    "yt-dlp exited with code 1\nERROR: [twitter] 1: Unable to download JSON metadata: 'Connection to x.com timed out.' (caused by TransportError('timed out'))";
+  let attempts = 0;
+  const { media } = fakeMedia((...args) => {
+    attempts += 1;
+    return attempts === 1 ? Promise.reject(new Error(timedOut)) : videoOf(42)(...args);
+  });
+  const share = shareOf(media, fakeStore().store, recordingLog().log);
+
+  await assertRejects(() => share.video(info.url, 1), Error, 'timed out');
+  assertEquals(await share.video(info.url, 1), PUBLISHED);
+  assertEquals(attempts, 2);
+});
+
 Deno.test('share: a probe that fails is the caller\u2019s to report, and nothing is stored', async () => {
   const { media } = fakeMedia();
   const { store, calls } = fakeStore();

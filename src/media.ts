@@ -3,6 +3,7 @@
  * pass, which copies whatever it can.
  */
 
+import type { RetryOptions } from '@std/async';
 import { basename, extname, join } from '@std/path';
 import type { Logger, Media, MediaOptions, Torrents, VideoInfo } from './types.ts';
 import {
@@ -23,11 +24,12 @@ import {
   posterArgs,
   probeFile,
 } from './ffmpeg.ts';
-import { megabytes, SECOND, seconds } from './format.ts';
+import { megabytes, SECOND, seconds, truncate, userMessage } from './format.ts';
 import { createLimiter } from './limit.ts';
+import { retrying } from './retry.ts';
 import { NORMAL_SPEED } from './speed.ts';
-import { isTorrentLink } from './torrent.ts';
-import { download, probe, type Wanted } from './ytdlp.ts';
+import { isTorrentLink, shortLink } from './torrent.ts';
+import { download, isNetworkFailure, probe, type Wanted } from './ytdlp.ts';
 
 /** Downloads go one level down, so the finished file can keep the download's name. */
 const SOURCE_DIR = 'source';
@@ -56,6 +58,46 @@ const describeProbe = (probe: MediaProbe): string => {
 const outputPath = (dir: string, source: string, extension: string): string =>
   join(dir, `${basename(source, extname(source))}.${extension}`);
 
+/**
+ * A site that did not answer is asked again, twice at most. A connection that hangs once
+ * mostly works the next time, and whoever ran the command should not have to find that out.
+ * No more than that, because a failure that stays costs every try in full: yt-dlp waits 20
+ * to 40 seconds on a site that does not answer.
+ */
+const NETWORK_RETRY: RetryOptions = {
+  maxAttempts: 3,
+  minTimeout: 2 * SECOND,
+  multiplier: 2,
+  jitter: 0,
+  isRetriable: isNetworkFailure,
+};
+
+/** As much of a failure as a line of log takes. yt-dlp ends with the line that explains it. */
+const REASON_LIMIT = 200;
+
+/**
+ * Runs `ask`, which has yt-dlp ask the site at `url` for something, and runs it again when
+ * the network was what failed. Each such failure is logged, since only the last one, if it
+ * comes to that, reaches whoever ran the command.
+ */
+export const reaching = <T>(
+  url: string,
+  ask: () => Promise<T>,
+  log: Logger,
+  options: RetryOptions = NETWORK_RETRY,
+): Promise<T> =>
+  retrying(async () => {
+    try {
+      return await ask();
+    } catch (error) {
+      if (isNetworkFailure(error)) {
+        const reason = userMessage(error).split('\n').at(-1) ?? '';
+        log.warn(`yt-dlp could not reach ${shortLink(url)}: ${truncate(reason, REASON_LIMIT)}`);
+      }
+      throw error;
+    }
+  }, options);
+
 export const createMedia = (options: MediaOptions, torrents: Torrents, log: Logger): Media => {
   const limit = createLimiter(CONCURRENT_JOBS);
 
@@ -65,7 +107,7 @@ export const createMedia = (options: MediaOptions, torrents: Torrents, log: Logg
     // A torrent has one rendition of a video, so what is wanted of it changes nothing.
     const path = isTorrentLink(info.url)
       ? await torrents.download(info, into)
-      : await download(info.url, into, options, wanted);
+      : await reaching(info.url, () => download(info.url, into, options, wanted), log);
     const elapsed = (performance.now() - started) / SECOND;
     const source = { path, probe: await probeFile(path) };
     log.info(
@@ -86,7 +128,10 @@ export const createMedia = (options: MediaOptions, torrents: Torrents, log: Logg
   };
 
   return {
-    probe: (url, file) => isTorrentLink(url) ? torrents.probe(url, file) : probe(url, options),
+    probe: (url, file) =>
+      isTorrentLink(url)
+        ? torrents.probe(url, file)
+        : reaching(url, () => probe(url, options), log),
 
     video: (info, dir, budget, speed) =>
       limit(async () => {

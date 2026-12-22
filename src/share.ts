@@ -12,6 +12,7 @@ import { attachmentOf, withTempDir } from './process.ts';
 import { evictions } from './room.ts';
 import { NORMAL_SPEED, speedLabel } from './speed.ts';
 import { shortLink } from './torrent.ts';
+import { isNetworkFailure } from './ytdlp.ts';
 import type {
   Attachment,
   Fits,
@@ -121,12 +122,14 @@ export const createShare = (deps: ShareDeps): Share => {
   const { media, store, limitBytes, log } = deps;
 
   // A failure is remembered briefly, so a repeated command cannot restart a failing download
-  // every few seconds. A link is remembered for an hour. A file is not remembered at all:
-  // those who asked while it was being made share it, and keeping it would be keeping the
-  // whole of it in memory.
+  // every few seconds. Not when the network was what failed: that says nothing about the
+  // video, and it has had its retries already, so the next command is a new try and not the
+  // old answer. A link is remembered for an hour. A file is not remembered at all: those who
+  // asked while it was being made share it, and keeping it would be keeping the whole of it
+  // in memory.
   const publishes = createMemo<Outcome>({
     ttlMs: (made) => 'url' in made ? HOUR : 0,
-    errorTtlMs: 60 * SECOND,
+    errorTtlMs: (error) => isNetworkFailure(error) ? 0 : 60 * SECOND,
   });
 
   /**

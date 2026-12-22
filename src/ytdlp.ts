@@ -251,6 +251,27 @@ export const parseDownloadOutput = (url: string, stdout: string): string => {
   return path;
 };
 
+/**
+ * What yt-dlp calls a failure of the connection, whichever of its two HTTP clients made it: no
+ * connection, no answer in time or a name that did not resolve (TransportError), an answer
+ * that stopped halfway (IncompleteRead), a TLS handshake that broke (SSLError). A certificate
+ * that does not verify has a name of its own and is not among them.
+ */
+const CONNECTION_FAILED = /\b(?:TransportError|IncompleteRead|SSLError)\b/;
+
+/** A server that answered with an error of its own. */
+const SERVER_FAILED = /\bHTTP Error 5\d\d\b/;
+
+/**
+ * Pure. Whether yt-dlp failed for the network or the server, and not for the video. Such a
+ * failure is worth another try. What a site did answer is not: a video that is gone (404),
+ * refused (403) or rate-limited (429) is the same the next time. yt-dlp tries again by itself
+ * for a video's bytes, but for most sites not for the requests that find the video.
+ */
+export const isNetworkFailure = (error: unknown): boolean =>
+  error instanceof Error &&
+  (CONNECTION_FAILED.test(error.message) || SERVER_FAILED.test(error.message));
+
 /** Metadata only (`yt-dlp -j`). Downloads nothing. */
 export const probe = async (url: string, options: MediaOptions): Promise<VideoInfo> =>
   await byAddress(parseProbeOutput(

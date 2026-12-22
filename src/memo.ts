@@ -6,8 +6,11 @@ export type MemoOptions<T> = Readonly<{
    * it resolved to. At zero nothing is remembered, and only a run in flight is shared.
    */
   ttlMs: number | ((value: T) => number);
-  /** How long a failure is reused once it settles, so retries cannot hammer a failing task. */
-  errorTtlMs: number;
+  /**
+   * How long a failure is reused once it settles, so retries cannot hammer a failing task:
+   * one span for all, or one that goes by the failure. At zero it is not remembered.
+   */
+  errorTtlMs: number | ((error: unknown) => number);
   /** Most keys remembered at once; the oldest go first. Defaults to 1000. */
   maxEntries?: number;
   now?: () => number;
@@ -33,6 +36,8 @@ const DEFAULT_MAX_ENTRIES = 1000;
 export const createMemo = <T>(options: MemoOptions<T>): Memo<T> => {
   const { ttlMs, errorTtlMs, maxEntries = DEFAULT_MAX_ENTRIES, now = Date.now } = options;
   const ttlOf = (value: T): number => typeof ttlMs === 'function' ? ttlMs(value) : ttlMs;
+  const errorTtlOf = (error: unknown): number =>
+    typeof errorTtlMs === 'function' ? errorTtlMs(error) : errorTtlMs;
   // A Map iterates in insertion order, so its first key is the oldest.
   const entries = new Map<string, Entry<T>>();
 
@@ -64,7 +69,7 @@ export const createMemo = <T>(options: MemoOptions<T>): Memo<T> => {
       // Let go of at once, with whatever it resolved to, and not when the next call makes room.
       if (ms <= 0 && entries.get(key) === entry) entries.delete(key);
     };
-    promise.then((value) => expireIn(ttlOf(value)), () => expireIn(errorTtlMs));
+    promise.then((value) => expireIn(ttlOf(value)), (error) => expireIn(errorTtlOf(error)));
 
     return promise;
   };
