@@ -15,14 +15,14 @@ import {
   lateReply,
   linkReply,
   linkText,
-  MESSAGE_LIMIT,
   parseRequest,
+  readsEveryMessage,
   type Responder,
   startRetrying,
   tooLargeReply,
-  truncate,
   uploadLimitOf,
 } from './bot.ts';
+import { MESSAGE_LIMIT } from './format.ts';
 import type { Budget, Logger, Media, Share, VideoInfo } from './types.ts';
 
 const dl = (
@@ -203,15 +203,6 @@ Deno.test('parseRequest', async (t) => {
       assertStringIncludes(result.message, expected);
     });
   }
-});
-
-Deno.test('truncate never exceeds the limit or splits a surrogate pair', () => {
-  assertEquals(truncate('short', 10), 'short');
-  assertEquals(truncate('abcdef', 4), 'abc…');
-  const emoji = '😀😀😀';
-  const cut = truncate(emoji, 4);
-  assert(cut.length <= 4);
-  assertEquals(cut, '😀…');
 });
 
 Deno.test('linkText: a title that Discord shows as written and never as raw markup', () => {
@@ -910,4 +901,17 @@ Deno.test('answerDl: work that is done in time is answered as ever, with no word
   await delay(80);
   assertEquals(recorded.calls, ['defer', 'edit']);
   assertEquals(recorded.edits[0]?.content, '[Cat](https://v.example.com/video/x-a)');
+});
+
+Deno.test('readsEveryMessage goes by either of the two message-content flags', () => {
+  const cases: readonly (readonly [number | undefined, boolean])[] = [
+    [undefined, false],
+    [0, false],
+    // Presence and members, the other two privileged ones.
+    [(1 << 13) | (1 << 15), false],
+    [1 << 18, true],
+    [1 << 19, true],
+    [(1 << 19) | (1 << 23), true],
+  ];
+  for (const [flags, expected] of cases) assertEquals(readsEveryMessage(flags), expected);
 });

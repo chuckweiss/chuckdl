@@ -46,6 +46,9 @@ Deno.test('blank and whitespace-only values count as unset', () => {
     LOG_FILE: '',
     BROWSER_PROFILE: ' ',
     TORRENT_ADAPTER: ' ',
+    ANTHROPIC_API_KEY: ' ',
+    // A model without a key is not a chat.
+    CLAUDE_MODEL: 'claude-haiku-5-5',
     R2_BUCKET: ' ',
   });
   assertEquals(config, {
@@ -62,6 +65,8 @@ Deno.test('every variable is read', () => {
     LOG_FILE: 'C:\\logs\\bot.log',
     // A name as Windows spells it, spaces and all.
     TORRENT_ADAPTER: ' Wi-Fi 4 ',
+    ANTHROPIC_API_KEY: ' key ',
+    CLAUDE_MODEL: 'claude-haiku-5-5',
     ...R2,
     VIDEO_ORIGIN: 'https://pub-123.r2.dev/',
   });
@@ -69,7 +74,15 @@ Deno.test('every variable is read', () => {
     discordToken: TOKEN,
     media: { codec: 'h264', cookiesFromBrowser: 'firefox' },
     share: { ...R2_CONFIG, videoOrigin: 'https://pub-123.r2.dev' },
+    chat: { apiKey: 'key', model: 'claude-haiku-5-5' },
     torrentAdapter: 'Wi-Fi 4',
+  });
+});
+
+Deno.test('a key alone turns the chat on, with the model it has by default', () => {
+  assertEquals(loadConfig({ DISCORD_TOKEN: TOKEN, ANTHROPIC_API_KEY: 'key' }).chat, {
+    apiKey: 'key',
+    model: 'claude-sonnet-5-6',
   });
 });
 

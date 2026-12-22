@@ -1,4 +1,4 @@
-import { assertEquals } from '@std/assert';
+import { assert, assertEquals } from '@std/assert';
 import {
   DAY,
   gigabytes,
@@ -8,6 +8,7 @@ import {
   SECOND,
   seconds,
   span,
+  truncate,
   userMessage,
 } from './format.ts';
 
@@ -46,4 +47,13 @@ Deno.test('userMessage: the error itself, never what caused it', () => {
   const circular: Record<string, unknown> = { id: 1n };
   circular.self = circular;
   assertEquals(userMessage(new Error('x', { cause: circular })), 'x');
+});
+
+Deno.test('truncate never exceeds the limit or splits a surrogate pair', () => {
+  assertEquals(truncate('short', 10), 'short');
+  assertEquals(truncate('abcdef', 4), 'abc…');
+  const emoji = '😀😀😀';
+  const cut = truncate(emoji, 4);
+  assert(cut.length <= 4);
+  assertEquals(cut, '😀…');
 });

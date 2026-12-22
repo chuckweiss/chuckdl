@@ -1,6 +1,7 @@
 /**
  * The Discord side: one `/dl` slash command, answered by downloading a video and attaching
  * it or its animation, or linking to it when it is too big to attach and link sharing is set up.
+ * And, when a chat model is set up, messages that mention the bot, answered by it.
  *
  * The command definition, request parsing and reply text are data and plain functions;
  * `createDiscordBot` only wires discordeno's events to them.
@@ -10,24 +11,34 @@ import { retry, RetryError, type RetryOptions } from '@std/async';
 import {
   ApplicationCommandOptionTypes,
   ApplicationCommandTypes,
+  ApplicationFlags,
   createBot,
   createDesiredPropertiesObject,
   type CreateSlashApplicationCommand,
   DiscordApplicationIntegrationType,
   DiscordInteractionContextType,
+  Intents,
   type InteractionCallbackData,
   InteractionTypes,
   MessageFlags,
 } from 'discordeno';
 import { uploadBudget } from './budget.ts';
-import { MINUTE, SECOND, seconds, span, userMessage } from './format.ts';
+import { MESSAGE_LIMIT, MINUTE, SECOND, seconds, span, truncate, userMessage } from './format.ts';
+import { answerMention, HISTORY_MESSAGES, isMention, lineOf } from './mention.ts';
 import { isLocalLink, isRecord, parseHttpUrl, positive } from './narrow.ts';
 import { attachmentOf, withTempDir } from './process.ts';
 import { atSpeed, MAX_SPEED, MIN_SPEED, NORMAL_SPEED, parseSpeed } from './speed.ts';
 import { isTorrentLink, parseMagnetLink, shortLink } from './torrent.ts';
-import type { Attachment, Fits, Logger, Media, Share } from './types.ts';
+import type { Attachment, Chat, Fits, Logger, Media, Share } from './types.ts';
 
-export type BotDeps = Readonly<{ token: string; media: Media; share?: Share; log: Logger }>;
+export type BotDeps = Readonly<{
+  token: string;
+  media: Media;
+  share?: Share;
+  /** Answers messages that mention the bot. Without it they are not listened for at all. */
+  chat?: Chat;
+  log: Logger;
+}>;
 
 export type DiscordBot = Readonly<{
   /** Connects to Discord, trying again for a while when it cannot be reached. */
@@ -74,9 +85,6 @@ export type Responder = Readonly<{
 
 const COMMAND_NAME = 'dl';
 
-/** Discord rejects message content longer than this. */
-export const MESSAGE_LIMIT = 2000;
-
 const MODE_LABELS: Readonly<Record<Mode, string>> = {
   link: 'File, or a link when it is too big for one',
   file: 'File, made smaller when it is too big',
@@ -100,6 +108,18 @@ export const uploadLimitOf = (interaction: unknown): number =>
 
 /** Replies never ping anyone, whatever a video title says. */
 const NO_MENTIONS = { parse: [] };
+
+/** An answer pings the one it answers, and nobody a chat model happens to name. */
+const ONLY_THE_ASKER = { parse: [], repliedUser: true };
+
+/**
+ * Pure. Whether Discord hands this application the text of messages that do not mention it,
+ * going by the flags of the application: the "Message Content Intent" switch of the Developer
+ * Portal sets one of two, by whether the bot is verified.
+ */
+export const readsEveryMessage = (flags: number | undefined): boolean =>
+  ((flags ?? 0) &
+    (ApplicationFlags.GatewayMessageContent | ApplicationFlags.GatewayMessageContentLimited)) !== 0;
 
 /** The modes on offer: a link needs link sharing. */
 const modesFor = (canShare: boolean): readonly Mode[] =>
@@ -211,15 +231,6 @@ export const parseRequest = (data: CommandData, canShare: boolean): ParseResult 
   }
 
   return { ok: true, request: { url, mode, speed, ...(file === undefined ? {} : { file }) } };
-};
-
-/** `text` cut to at most `max` UTF-16 units, marked with an ellipsis, never splitting a surrogate pair. */
-export const truncate = (text: string, max: number): string => {
-  if (text.length <= max) return text;
-  const end = max - 1;
-  const code = text.charCodeAt(end - 1);
-  const safeEnd = code >= 0xd800 && code <= 0xdbff ? end - 1 : end;
-  return `${text.slice(0, safeEnd)}…`;
 };
 
 /**
@@ -500,15 +511,29 @@ const formatArgs = (args: readonly unknown[]): string =>
   args.map((arg) => typeof arg === 'string' ? arg : Deno.inspect(arg, { depth: 3 })).join(' ');
 
 export const createDiscordBot = (deps: BotDeps): DiscordBot => {
-  const { token, share, log } = deps;
+  const { token, share, chat, log } = deps;
   const canShare = share !== undefined;
 
   const bot = createBot({
     token,
-    // Slash commands arrive without any intents.
+    // Slash commands arrive without any intents. Mentions need the messages of servers, and
+    // no more: Discord sends the text of a message to a bot it mentions. The privileged
+    // message-content intent is never asked for here, because asking for it while it is off
+    // in the Developer Portal gets the connection refused, and `/dl` with it.
+    ...(chat ? { intents: Intents.GuildMessages } : {}),
     desiredProperties: createDesiredPropertiesObject({
       interaction: { id: true, type: true, token: true, data: true },
-      user: { username: true },
+      user: { id: true, username: true, globalName: true, toggles: true },
+      message: {
+        id: true,
+        content: true,
+        author: true,
+        channelId: true,
+        guildId: true,
+        mentions: true,
+        attachments: true,
+      },
+      attachment: { filename: true },
     }),
     loggerFactory: (name) => ({
       debug: () => {},
@@ -526,6 +551,24 @@ export const createDiscordBot = (deps: BotDeps): DiscordBot => {
       log.info(`Ready as ${user.username}; /dl offers ${modesFor(canShare).join(', ')}`);
     } catch (error) {
       log.error('Could not register slash commands', error);
+    }
+    if (chat) await reportHistoryAccess();
+  };
+
+  /** Said at start-up, because the answers themselves do not show what they were not given. */
+  const reportHistoryAccess = async (): Promise<void> => {
+    try {
+      const { flags } = await bot.rest.getApplicationInfo();
+      if (readsEveryMessage(flags)) {
+        log.info(`mentions are answered from the last ${HISTORY_MESSAGES} messages of the channel`);
+      } else {
+        log.warn(
+          'the Message Content Intent is off in the Developer Portal: Discord keeps back the ' +
+            'text of earlier messages, so mentions are answered without the channel before them',
+        );
+      }
+    } catch (error) {
+      log.warn(`could not check whether earlier messages can be read: ${userMessage(error)}`);
     }
   };
 
@@ -548,6 +591,29 @@ export const createDiscordBot = (deps: BotDeps): DiscordBot => {
       respondPrivately: (reply) => interaction.respond(reply, { isPrivate: true }),
     }, data);
   };
+
+  if (chat) {
+    bot.events.messageCreate = async (message) => {
+      if (message.guildId === undefined || !isMention(message, bot.id)) return;
+      const mention = lineOf(message, bot.id);
+      if (mention === undefined) return;
+
+      const { channelId, id } = message;
+      await answerMention({ chat, log }, {
+        // Discord lists the newest first.
+        history: async () =>
+          (await bot.helpers.getMessages(channelId, { before: id, limit: HISTORY_MESSAGES }))
+            .toReversed().flatMap((earlier) => lineOf(earlier, bot.id) ?? []),
+        typing: () => bot.helpers.triggerTypingIndicator(channelId),
+        send: (content, first) =>
+          bot.helpers.sendMessage(channelId, {
+            content,
+            allowedMentions: ONLY_THE_ASKER,
+            ...(first ? { messageReference: { messageId: id, failIfNotExists: false } } : {}),
+          }),
+      }, mention);
+    };
+  }
 
   return { start: () => startRetrying(() => bot.start(), log) };
 };

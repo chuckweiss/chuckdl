@@ -24,3 +24,15 @@ export const gigabytes = (bytes: number): string => `${(bytes / 1_000_000_000).t
  */
 export const userMessage = (error: unknown): string =>
   (error instanceof Error ? error.message : String(error)).trim() || 'Unknown error';
+
+/** Discord rejects message content longer than this. */
+export const MESSAGE_LIMIT = 2000;
+
+/** `text` cut to at most `max` UTF-16 units, marked with an ellipsis, never splitting a surrogate pair. */
+export const truncate = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  const end = max - 1;
+  const code = text.charCodeAt(end - 1);
+  const safeEnd = code >= 0xd800 && code <= 0xdbff ? end - 1 : end;
+  return `${text.slice(0, safeEnd)}…`;
+};

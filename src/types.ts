@@ -164,6 +164,24 @@ export type Share = Readonly<{
   gif: (url: string, speed: number, file?: string, fits?: Fits) => Promise<Shared>;
 }>;
 
+/** One message of a channel, as the chat model is shown it. */
+export type ChatLine = Readonly<{
+  /** Who wrote it, by the name the channel shows them under. */
+  author: string;
+  /** Its text, with mentions spelled as names and attached files named. */
+  text: string;
+  /** When it was sent, in milliseconds since the epoch. */
+  sentAt: number;
+  /** Whether the bot itself wrote it. */
+  mine: boolean;
+}>;
+
+/** A chat model that answers one message in the light of what was said before it. */
+export type Chat = Readonly<{
+  /** The answer to `mention`. `history` is what the channel said before it, oldest first. */
+  reply: (history: readonly ChatLine[], mention: ChatLine) => Promise<string>;
+}>;
+
 export type Logger = Readonly<{
   info: (message: string) => void;
   warn: (message: string) => void;
@@ -187,10 +205,18 @@ export type ShareConfig = Readonly<{
   limitBytes: number;
 }>;
 
+/** What talking to Claude needs. Absent as a whole when no API key is set. */
+export type ChatConfig = Readonly<{
+  apiKey: string;
+  /** The model that answers, by its API name. */
+  model: string;
+}>;
+
 export type Config = Readonly<{
   discordToken: string;
   media: MediaOptions;
   share?: ShareConfig;
+  chat?: ChatConfig;
   /** The one network adapter torrents may use, by its name or its address. */
   torrentAdapter?: string;
 }>;

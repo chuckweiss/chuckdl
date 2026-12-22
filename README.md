@@ -1,6 +1,7 @@
 # chuckdl
 
 A Discord bot that downloads videos with yt-dlp, or out of a torrent with aria2c, and posts them in a form Discord plays inline.
+Given a Claude API key, it also [answers when it is mentioned](#mentions-answers-from-claude).
 It runs on a Windows PC with an NVIDIA GPU, which it uses for the encoding it cannot avoid.
 Written in Deno with discordeno.
 
@@ -139,16 +140,30 @@ A site yt-dlp knows numbers its videos, and the catch-all has only the address. 
 
 Measured: a direct link to a 62 MB mp4 took 10 seconds, and a page with a `<video>` tag 5.
 
+### Mentions: answers from Claude
+
+With an Anthropic API key set, the bot answers a message in a server that mentions it (`@chuckdl what was that film called?`). A reply to one of its own messages mentions it too, unless the author turned that off, so a conversation can go on by replying. The answer is posted as a reply to the message. Without a key the bot does not listen to messages at all.
+
+- **What Claude is shown.** The message, and the channel before it: the last 100 messages, or as many of the newest as fit in 16,000 characters. Each is a line with its time, its author and its text. Only text: an attached file is shown by its name, and links are not opened.
+- **What it remembers.** Nothing. Every answer is made from what the channel holds at that moment, the bot's own earlier answers included, so the channel is the conversation.
+- **The model** is the one `CLAUDE_MODEL` names, `claude-sonnet-5-6` unless set. A request it declines is passed on to another model by Anthropic (`fallbacks: "default"`), and when that one declines too the bot says so.
+- **Who can ask.** Everyone in a server the bot is in, and each answer is paid for from the key's credits. Other bots are not answered, and neither are direct messages.
+- **How long.** An answer longer than one Discord message is posted as up to three, and cut short after that.
+- **When it fails,** the reply is one sentence saying why: the month's credits are used up, the key was refused, Claude could not be reached.
+- **Cost.** The log has a line for every answer with the tokens read and written. By the list price of Sonnet 5.6 ($2 and $10 per million), a channel's worth of context and a short answer come to about a cent. That is an estimate from the prices, not a measurement.
+
+Setting it up is three steps: see [Chat setup](#chat-setup).
+
 ## Quick start (upload only)
 
 1. Install the tools: `deno task setup`. It installs yt-dlp, ffmpeg and aria2 with winget. Open a new terminal afterwards so they are on `PATH`. Deno itself must already be installed.
-2. Create the bot in the [Discord Developer Portal](https://discord.com/developers/applications): **New Application**, then on the **Bot** page reset and copy the token. No privileged gateway intents are needed; leave them off.
+2. Create the bot in the [Discord Developer Portal](https://discord.com/developers/applications): **New Application**, then on the **Bot** page reset and copy the token. No privileged gateway intents are needed for `/dl`; leave them off unless the bot is to [answer mentions](#chat-setup).
 3. Create `.env` from the template and set `DISCORD_TOKEN`:
    ```powershell
    copy .env.example .env
    ```
 4. Start it: `deno task start`. The bot registers `/dl` on startup.
-5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket, a PC that fetches any web address they name, torrents downloaded from your address and, with `BROWSER_PROFILE` set, downloads made with your browser's logins. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
+5. Keep the bot private. On the **Bot** page, turn **Public Bot** off. The bot has no list of who may use it: anyone who can install it gets your GPU, your R2 bucket, a PC that fetches any web address they name, torrents downloaded from your address, with `BROWSER_PROFILE` set, downloads made with your browser's logins, and with `ANTHROPIC_API_KEY` set, answers paid for from your Claude credits. With Public Bot off, only you can install it. Everyone in a server you add it to can still use `/dl` there, so add it only to servers you trust with that. (If Discord refuses to turn Public Bot off, set **Install Link** to **None** on the **Installation** page first, then use the URL from **OAuth2** > **URL Generator** to install.)
 6. Install the app. On the **Installation** page, enable **Guild Install** (scopes `applications.commands` and `bot`) and, if you want `/dl` everywhere, **User Install** (scope `applications.commands`). Open the install link it shows.
 
 Never run a second copy (`deno task dev`, a worktree) with the same token while the live bot is up. Both would answer the same commands.
@@ -201,6 +216,16 @@ The bot talks to `https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com`. If you crea
 ### 5. Turn it on
 
 Fill in `VIDEO_ORIGIN` (`https://v.example.com`) and the four `R2_*` values in `.env`, then restart the bot. Those five go together: if only some are set, the bot refuses to start and names the missing ones.
+
+## Chat setup
+
+For [answers to mentions](#mentions-answers-from-claude). Skip it and the bot only does `/dl`.
+
+1. **A key.** In the [Claude Console](https://platform.claude.com/), create an API key and put it in `.env` as `ANTHROPIC_API_KEY`. The Console is an account of its own, apart from claude.ai, and answers are billed to its organization. Claude Max, Ultra and Team plans include API credits every month, which are claimed on claude.ai under **Settings** > **Billing** by linking a Console organization: see [API credits for Max, Ultra, and Team plans](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers). An organization with those credits, no bought credits and no auto-reload cannot spend more than them: when they are gone the API refuses until the next month's arrive, and the bot says so in the channel.
+2. **The channel's history.** On the **Bot** page of the [Discord Developer Portal](https://discord.com/developers/applications), turn on **Message Content Intent**. Without it Discord gives the bot the text of the message that mentions it and of its own messages, and keeps back everything else, so answers are made without the channel before them. The bot says at start-up which of the two it found. In the channels themselves the bot needs **View Channel**, **Read Message History** and **Send Messages**.
+3. **Restart the bot.** The key is read at start-up. The log then says `mentions are answered by claude-sonnet-5-6`.
+
+To use another model, set `CLAUDE_MODEL` to its API name, for example `claude-haiku-5-5` (cheaper) or `claude-opus-5-6`.
 
 ## What a link is
 
@@ -285,7 +310,7 @@ Manual experiments in Discord:
 | `src/log.ts`     | Console and file logger                                                 |
 | `src/process.ts` | Run a program without a shell, with a deadline; scoped temp directories |
 | `src/narrow.ts`  | Narrowing untrusted values: JSON fields, http(s) URLs, private networks |
-| `src/format.ts`  | Time units; sizes, durations and error messages as text                 |
+| `src/format.ts`  | Time units; sizes, durations and error messages as text, cut to length  |
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                 |
 | `src/speed.ts`   | What a playback speed may be, and how it is written                     |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                    |
@@ -300,7 +325,9 @@ Manual experiments in Discord:
 | `src/share.ts`   | Download once: hand back what fits as a file, publish the rest          |
 | `src/room.ts`    | Which stored videos go, oldest first, when a new one would not fit      |
 | `src/pages.ts`   | The HTML page a link points at                                          |
-| `src/bot.ts`     | The `/dl` command                                                       |
+| `src/chat.ts`    | Claude: what it is told and asked, and what is made of its answer       |
+| `src/mention.ts` | Answering a mention: the channel as lines, the answer as messages       |
+| `src/bot.ts`     | The `/dl` command, and the wiring of mentions                           |
 | `src/types.ts`   | Shared domain types                                                     |
 
 The code is functional, in the style of discordeno: no classes, and each stateful piece is a `createX(deps)` factory that returns a readonly record of functions. Modules depend on the shared types in `src/types.ts`, not on each other's internals, and decisions are pure functions tested next to the code. See `CLAUDE.md` for the full conventions.

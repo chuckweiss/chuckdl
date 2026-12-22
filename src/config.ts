@@ -1,6 +1,6 @@
 /** Validated configuration, read from an environment record. */
 
-import type { Codec, Config, ShareConfig } from './types.ts';
+import type { ChatConfig, Codec, Config, ShareConfig } from './types.ts';
 
 export type Env = Readonly<Record<string, string | undefined>>;
 
@@ -20,6 +20,8 @@ const DEFAULTS = {
   logFile: 'chuckdl.log',
   /** A gigabyte under the 10 GB that R2 stores for free. */
   limitGb: 9,
+  /** The model that answers mentions. */
+  model: 'claude-sonnet-5-6',
 } as const;
 
 /** Gigabytes as Cloudflare counts them. */
@@ -94,6 +96,16 @@ const parseShare = (env: Env, problems: Problems): ShareConfig | undefined => {
 };
 
 /**
+ * Undefined when there is no key, and mentions are then not answered. The model is not checked
+ * against the ones there are: a new one must not need a new release of the bot.
+ */
+const parseChat = (env: Env): ChatConfig | undefined => {
+  const apiKey = read(env, 'ANTHROPIC_API_KEY');
+  if (apiKey === undefined) return undefined;
+  return { apiKey, model: read(env, 'CLAUDE_MODEL') ?? DEFAULTS.model };
+};
+
+/**
  * Pure. Turns an environment record into a validated Config, or throws ONE Error listing
  * every problem. Messages name variables but never repeat the values of secret ones.
  */
@@ -114,10 +126,12 @@ export const loadConfig = (env: Env): Config => {
   // Not checked against the adapters there are: one that is down now may be up for the next
   // torrent, and until then torrents are refused, which is what naming it asks for.
   const torrentAdapter = read(env, 'TORRENT_ADAPTER');
+  const chat = parseChat(env);
   return {
     discordToken,
     media: cookiesFromBrowser === undefined ? media : { ...media, cookiesFromBrowser },
     ...(share === undefined ? {} : { share }),
+    ...(chat === undefined ? {} : { chat }),
     ...(torrentAdapter === undefined ? {} : { torrentAdapter }),
   };
 };

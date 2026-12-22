@@ -1,6 +1,7 @@
 /** Composition root: the only module that reads the environment and wires the pieces together. */
 
 import { createDiscordBot } from './src/bot.ts';
+import { createChat } from './src/chat.ts';
 import { loadConfig, logFilePath } from './src/config.ts';
 import { DAY, HOUR, userMessage } from './src/format.ts';
 import { createLogger } from './src/log.ts';
@@ -80,8 +81,15 @@ try {
   });
   if (!share) log.info('R2 is not configured: videos are uploaded to Discord instead of linked');
 
+  const chat = config.chat && createChat(config.chat, log);
+  log.info(
+    config.chat
+      ? `mentions are answered by ${config.chat.model}`
+      : 'ANTHROPIC_API_KEY is not set: mentions are not answered',
+  );
+
   keepYtDlpFresh(log);
-  await createDiscordBot({ token: config.discordToken, media, share, log }).start();
+  await createDiscordBot({ token: config.discordToken, media, share, chat, log }).start();
 } catch (error) {
   // Caught here because the rejection listener above would only log it, and leave a process
   // that looks alive (the update timer keeps it running) but never answers.

@@ -21,6 +21,7 @@
     "update": "deno update --latest"
   },
   "imports": {
+    "@anthropic-ai/sdk": "npm:@anthropic-ai/sdk@^1.23.0",
     "@std/assert": "jsr:@std/assert@^1.0.19",
     "@std/async": "jsr:@std/async@^1.5.1",
     "@std/html": "jsr:@std/html@^1.0.7",
