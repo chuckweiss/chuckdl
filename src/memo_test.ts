@@ -171,25 +171,3 @@ Deno.test('memo: the TTL can go by what the run resolved to, and at zero nothing
   clock.advance(1);
   assertEquals(await memo('a', task), 3);
 });
-
-Deno.test('memo: how long a failure is reused can go by the failure, and at zero it is not', async () => {
-  const clock = fakeClock();
-  const memo = createMemo<number>({
-    ttlMs: 1000,
-    errorTtlMs: (error) => error instanceof Error && error.message === 'passing' ? 0 : 100,
-    now: clock.now,
-  });
-  let runs = 0;
-  const failing = (message: string) => () => {
-    runs++;
-    return Promise.reject(new Error(message));
-  };
-
-  await assertRejects(() => memo('a', failing('passing')), Error, 'passing');
-  await assertRejects(() => memo('a', failing('passing')), Error, 'passing');
-  assertEquals(runs, 2);
-
-  await assertRejects(() => memo('b', failing('lasting')), Error, 'lasting');
-  await assertRejects(() => memo('b', failing('lasting')), Error, 'lasting');
-  assertEquals(runs, 3);
-});

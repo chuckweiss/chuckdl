@@ -4,7 +4,7 @@
  */
 
 import { LINK_BUDGET } from './budget.ts';
-import { HOUR, megabytes, SECOND } from './format.ts';
+import { HOUR, megabytes } from './format.ts';
 import { createLimiter } from './limit.ts';
 import { createMemo } from './memo.ts';
 import { previewPage } from './pages.ts';
@@ -12,7 +12,6 @@ import { attachmentOf, withTempDir } from './process.ts';
 import { evictions } from './room.ts';
 import { NORMAL_SPEED, speedLabel } from './speed.ts';
 import { shortLink } from './torrent.ts';
-import { isNetworkFailure } from './ytdlp.ts';
 import type {
   Attachment,
   Fits,
@@ -121,15 +120,13 @@ const STORE_ALL: Fits = () => false;
 export const createShare = (deps: ShareDeps): Share => {
   const { media, store, limitBytes, log } = deps;
 
-  // A failure is remembered briefly, so a repeated command cannot restart a failing download
-  // every few seconds. Not when the network was what failed: that says nothing about the
-  // video, and it has had its retries already, so the next command is a new try and not the
-  // old answer. A link is remembered for an hour. A file is not remembered at all: those who
-  // asked while it was being made share it, and keeping it would be keeping the whole of it
-  // in memory.
+  // A link is remembered for an hour. A file is not remembered at all: those who asked while
+  // it was being made share it, and keeping it would be keeping the whole of it in memory.
+  // Nor is a failure: those who were waiting on it get it, and the next command is a new try
+  // and not the old answer, which mostly was the network's and has passed.
   const publishes = createMemo<Outcome>({
     ttlMs: (made) => 'url' in made ? HOUR : 0,
-    errorTtlMs: (error) => isNetworkFailure(error) ? 0 : 60 * SECOND,
+    errorTtlMs: 0,
   });
 
   /**

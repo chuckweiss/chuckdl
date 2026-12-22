@@ -205,7 +205,7 @@ Deno.test('share: a video and its animation are stored apart, and neither stands
   assertEquals(mediaCalls, [`probe ${info.url}`, `gif ${info.url}`, `probe ${info.url}`]);
 });
 
-Deno.test('share: a failed gif rejects with its own reason and is logged once', async () => {
+Deno.test('share: a failed gif rejects with its own reason and is logged', async () => {
   const { media } = fakeMedia();
   const { store, calls } = fakeStore();
   const { log, of } = recordingLog();
@@ -216,7 +216,6 @@ Deno.test('share: a failed gif rejects with its own reason and is logged once', 
   );
 
   await assertRejects(() => share.gif(info.url, 1), Error, 'The clip is 12:00 long');
-  await assertRejects(() => share.gif(info.url, 1), Error, 'The clip is 12:00 long'); // remembered
   assertEquals(calls, [`has ${GIF}`]);
   assertEquals(of('error').map(([, message]) => message), [
     `publishing ${GIF} from ${info.url} failed`,
@@ -331,29 +330,35 @@ Deno.test('share: concurrent publishes share one download, and each gets its own
   assertEquals(calls.filter((call) => call.startsWith('put')).length, 3);
 });
 
-Deno.test('share: a failed publish rejects for its waiters and is logged once', async () => {
-  const { media } = fakeMedia(() => Promise.reject(new Error('yt-dlp exploded')));
+Deno.test('share: a failed publish rejects for all who were waiting on it and is logged once', async () => {
+  const gate = Promise.withResolvers<void>();
+  const { media } = fakeMedia(async () => {
+    await gate.promise;
+    throw new Error('yt-dlp exploded');
+  });
   const { log, of } = recordingLog();
   const share = shareOf(media, fakeStore().store, log);
 
-  await assertRejects(() => share.video(info.url, 1), Error, 'yt-dlp exploded');
-  await assertRejects(() => share.video(info.url, 1), Error, 'yt-dlp exploded'); // remembered
+  const first = share.video(info.url, 1);
+  const second = share.video(info.url, 1);
+  await delay(5);
+  gate.resolve();
+  await assertRejects(() => first, Error, 'yt-dlp exploded');
+  await assertRejects(() => second, Error, 'yt-dlp exploded');
   assertEquals(of('error').map(([, message]) => message), [
     `publishing ${PAGE} from ${info.url} failed`,
   ]);
 });
 
-Deno.test('share: a publish the network failed is not remembered, so the next ask tries again', async () => {
-  const timedOut =
-    "yt-dlp exited with code 1\nERROR: [twitter] 1: Unable to download JSON metadata: 'Connection to x.com timed out.' (caused by TransportError('timed out'))";
+Deno.test('share: a failure is not remembered, so the next ask tries again', async () => {
   let attempts = 0;
   const { media } = fakeMedia((...args) => {
     attempts += 1;
-    return attempts === 1 ? Promise.reject(new Error(timedOut)) : videoOf(42)(...args);
+    return attempts === 1 ? Promise.reject(new Error('yt-dlp exploded')) : videoOf(42)(...args);
   });
   const share = shareOf(media, fakeStore().store, recordingLog().log);
 
-  await assertRejects(() => share.video(info.url, 1), Error, 'timed out');
+  await assertRejects(() => share.video(info.url, 1), Error, 'yt-dlp exploded');
   assertEquals(await share.video(info.url, 1), PUBLISHED);
   assertEquals(attempts, 2);
 });
