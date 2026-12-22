@@ -1,5 +1,6 @@
 /** Composition root: the only module that reads the environment and wires the pieces together. */
 
+import { adapterAddress, type Tied } from './src/adapter.ts';
 import { createDiscordBot } from './src/bot.ts';
 import { createChat } from './src/chat.ts';
 import { loadConfig, logFilePath } from './src/config.ts';
@@ -9,7 +10,7 @@ import { createMedia } from './src/media.ts';
 import { sweepTempDirs } from './src/process.ts';
 import { createR2Store } from './src/r2.ts';
 import { createShare } from './src/share.ts';
-import { adapterAddress, createTorrents, PUBLIC_TRACKERS } from './src/torrent.ts';
+import { createTorrents, PUBLIC_TRACKERS } from './src/torrent.ts';
 import type { Logger } from './src/types.ts';
 import { selfUpdate } from './src/ytdlp.ts';
 
@@ -37,14 +38,16 @@ const sweepStaleTempDirs = async (log: Logger): Promise<void> => {
   }
 };
 
-/** Said at start-up, so that a misspelled adapter shows in the log before the first torrent does. */
-const reportTorrentAdapter = (adapter: string | undefined, log: Logger): void => {
+/** Said at start-up, so that a misspelled adapter shows in the log before the first use of it does. */
+const reportAdapter = (what: Tied, adapter: string | undefined, log: Logger): void => {
   if (adapter === undefined) return;
   try {
-    const address = adapterAddress(adapter, Deno.networkInterfaces());
-    log.info(`torrents go through the network adapter "${adapter}" only, now at ${address}`);
+    const address = adapterAddress(adapter, Deno.networkInterfaces(), what);
+    log.info(
+      `${what.toLowerCase()} go through the network adapter "${adapter}" only, now at ${address}`,
+    );
   } catch (error) {
-    log.warn(`${userMessage(error)} Torrents are refused until it is.`);
+    log.warn(`${userMessage(error)} ${what} are refused until it is.`);
   }
 };
 
@@ -70,7 +73,8 @@ try {
   const config = loadConfig(env);
   await sweepStaleTempDirs(log);
 
-  reportTorrentAdapter(config.torrentAdapter, log);
+  reportAdapter('Downloads', config.media.adapter, log);
+  reportAdapter('Torrents', config.torrentAdapter, log);
   const torrents = createTorrents({ trackers: PUBLIC_TRACKERS, adapter: config.torrentAdapter });
   const media = createMedia(config.media, torrents, log);
   const share = config.share && createShare({

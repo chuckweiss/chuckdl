@@ -4,6 +4,7 @@
  */
 
 import { join } from '@std/path';
+import { adapterAddress } from './adapter.ts';
 import {
   type Bencoded,
   type BencodedDict,
@@ -57,13 +58,6 @@ export type TorrentDeps = Readonly<{
    * is behind. Without it they leave the PC the way everything else does.
    */
   adapter?: string;
-}>;
-
-/** One address of one of this PC's network adapters, as `Deno.networkInterfaces` lists them. */
-export type AdapterAddress = Readonly<{
-  name: string;
-  family: 'IPv4' | 'IPv6';
-  address: string;
 }>;
 
 /**
@@ -365,26 +359,6 @@ export const videoOf = (info: VideoInfo, torrent: Torrent): TorrentFile => {
 export const fileName = (torrent: Torrent, video: TorrentFile): string =>
   `${EXTRACTOR}-${torrent.infoHash.slice(0, 12)}-${video.index}.${extensionOf(video.path)}`;
 
-/** What Windows gives an adapter that asked for an address and got no answer. It leads nowhere. */
-const SELF_ASSIGNED = '169.254.';
-
-/**
- * Pure. The address torrents are tied to: the IPv4 address of the adapter named, or the
- * address itself when this PC has it. Throws when that adapter is not connected: the point
- * of naming one is that a torrent never goes out by another.
- */
-export const adapterAddress = (adapter: string, addresses: readonly AdapterAddress[]): string => {
-  const wanted = adapter.toLowerCase();
-  const found = addresses.find(({ name, family, address }) =>
-    family === 'IPv4' && !address.startsWith(SELF_ASSIGNED) &&
-    (name.toLowerCase() === wanted || address === wanted)
-  );
-  if (found) return found.address;
-  throw new Error(
-    `Torrents are set to go through the network adapter "${adapter}" only, and it is not connected.`,
-  );
-};
-
 /**
  * Shared by every invocation.
  *
@@ -552,7 +526,9 @@ export const createTorrents = ({ trackers, adapter }: TorrentDeps): Torrents => 
   // Looked up before every use and never kept: an adapter's address changes, and one that has
   // dropped must stop the next torrent rather than be remembered as it was.
   const address = (): string | undefined =>
-    adapter === undefined ? undefined : adapterAddress(adapter, Deno.networkInterfaces());
+    adapter === undefined
+      ? undefined
+      : adapterAddress(adapter, Deno.networkInterfaces(), 'Torrents');
 
   const aria2c = (args: readonly string[], timeoutMs: number): Promise<Outcome> =>
     execute(ARIA2C, args, { timeoutMs }).catch((cause) => {

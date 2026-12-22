@@ -113,7 +113,7 @@ Measured on the Blender Foundation's open films: Sintel (129 MB, 15 minutes of H
 
 ### Torrents through a VPN
 
-`TORRENT_ADAPTER` names the one network adapter torrents may use, by its name as Windows lists it (`Get-NetAdapter`, for example `Wi-Fi 4`) or by its address. Every connection aria2c makes is then bound to that adapter's address: trackers, the DHT, peers and web seeds. So is the bot's own fetch of a `.torrent` file. Windows sends what is bound to an adapter out of that adapter and no other, and while the adapter is not connected the bot refuses torrents instead of going out another way. The log says at start-up which address that is. Everything else the bot does (Discord, yt-dlp, R2) goes the ordinary way.
+`TORRENT_ADAPTER` names the one network adapter torrents may use, by its name as Windows lists it (`Get-NetAdapter`, for example `Wi-Fi 4`) or by its address. Every connection aria2c makes is then bound to that adapter's address: trackers, the DHT, peers and web seeds. So is the bot's own fetch of a `.torrent` file. Windows sends what is bound to an adapter out of that adapter and no other, and while the adapter is not connected the bot refuses torrents instead of going out another way. The log says at start-up which address that is. Everything else the bot does (Discord, yt-dlp, R2) goes the way Windows chooses, unless `DOWNLOAD_ADAPTER` says otherwise for yt-dlp: see below.
 
 The setting only chooses the way out. What makes it private is a VPN behind that adapter:
 
@@ -123,6 +123,14 @@ The setting only chooses the way out. What makes it private is a VPN behind that
 To see what the world sees through an adapter, ask from its address: `curl.exe --interface 192.168.0.70 https://api.ipify.org` prints the public address. It has to be the VPN's, and with the VPN switched off it has to print nothing.
 
 Not covered: looking up a tracker's name, which goes to the PC's usual DNS server, and IPv6, which is off for a torrent that is tied to an adapter.
+
+### Other downloads through one adapter
+
+A PC with two adapters on the network has two ways out, and Windows picks between them by their metrics. `DOWNLOAD_ADAPTER` takes that choice away from it for everything yt-dlp fetches: it names the one adapter yt-dlp may use, the same way `TORRENT_ADAPTER` does (for example `Ethernet 11`). yt-dlp is then told to make every connection from that adapter's address (`--source-address`), both to find a video and to fetch it, and while the adapter is not connected the bot refuses downloads instead of going out another way. The log says at start-up which address that is. Seen on 2026-12-22 on a PC with a cable and a Wi-Fi card: tied to either one's address, yt-dlp's own client and the one that poses as a browser both connected from that address.
+
+With the cable named here and the Wi-Fi card named for torrents, a VPN behind the Wi-Fi card carries the torrents and nothing else.
+
+Not covered: looking up a site's name, which Windows does through its usual DNS server; the rare stream yt-dlp hands to ffmpeg to fetch, which is not given the address; and the bot's own connections (Discord, R2, Claude), which go the way Windows chooses.
 
 ### Any other link
 
@@ -317,6 +325,7 @@ Manual experiments in Discord:
 | `src/format.ts`  | Time units; sizes, durations and error messages as text, cut to length       |
 | `src/limit.ts`   | Concurrency limit: so many tasks at once, the rest wait                      |
 | `src/retry.ts`   | Trying again, failing with the last attempt's own error                      |
+| `src/adapter.ts` | The address of the network adapter a setting names                           |
 | `src/speed.ts`   | What a playback speed may be, and how it is written                          |
 | `src/ytdlp.ts`   | yt-dlp: probe, download, self-update                                         |
 | `src/bencode.ts` | Reading bencode, which a torrent file is written in                          |

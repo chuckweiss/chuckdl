@@ -123,13 +123,19 @@ export const loadConfig = (env: Env): Config => {
   }
 
   const cookiesFromBrowser = read(env, 'BROWSER_PROFILE');
-  // Not checked against the adapters there are: one that is down now may be up for the next
-  // torrent, and until then torrents are refused, which is what naming it asks for.
+  // Neither adapter is checked against the adapters there are: one that is down now may be
+  // up for the next torrent or download, and until then those are refused, which is what
+  // naming it asks for.
+  const adapter = read(env, 'DOWNLOAD_ADAPTER');
   const torrentAdapter = read(env, 'TORRENT_ADAPTER');
   const chat = parseChat(env);
   return {
     discordToken,
-    media: cookiesFromBrowser === undefined ? media : { ...media, cookiesFromBrowser },
+    media: {
+      ...media,
+      ...(cookiesFromBrowser === undefined ? {} : { cookiesFromBrowser }),
+      ...(adapter === undefined ? {} : { adapter }),
+    },
     ...(share === undefined ? {} : { share }),
     ...(chat === undefined ? {} : { chat }),
     ...(torrentAdapter === undefined ? {} : { torrentAdapter }),

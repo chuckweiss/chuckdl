@@ -45,6 +45,7 @@ Deno.test('blank and whitespace-only values count as unset', () => {
     VIDEO_CODEC: '',
     LOG_FILE: '',
     BROWSER_PROFILE: ' ',
+    DOWNLOAD_ADAPTER: ' ',
     TORRENT_ADAPTER: ' ',
     ANTHROPIC_API_KEY: ' ',
     // A model without a key is not a chat.
@@ -63,7 +64,8 @@ Deno.test('every variable is read', () => {
     BROWSER_PROFILE: 'firefox',
     VIDEO_CODEC: 'H264',
     LOG_FILE: 'C:\\logs\\bot.log',
-    // A name as Windows spells it, spaces and all.
+    // Names as Windows spells them, spaces and all.
+    DOWNLOAD_ADAPTER: ' Ethernet 11 ',
     TORRENT_ADAPTER: ' Wi-Fi 4 ',
     ANTHROPIC_API_KEY: ' key ',
     CLAUDE_MODEL: 'claude-haiku-5-5',
@@ -72,7 +74,7 @@ Deno.test('every variable is read', () => {
   });
   assertEquals(config, {
     discordToken: TOKEN,
-    media: { codec: 'h264', cookiesFromBrowser: 'firefox' },
+    media: { codec: 'h264', cookiesFromBrowser: 'firefox', adapter: 'Ethernet 11' },
     share: { ...R2_CONFIG, videoOrigin: 'https://pub-123.r2.dev' },
     chat: { apiKey: 'key', model: 'claude-haiku-5-5' },
     torrentAdapter: 'Wi-Fi 4',

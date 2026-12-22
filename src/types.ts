@@ -63,6 +63,8 @@ export type MediaOptions = Readonly<{
   codec: Codec;
   /** Value for `yt-dlp --cookies-from-browser`, e.g. `firefox`. */
   cookiesFromBrowser?: string;
+  /** The one network adapter yt-dlp may use, by its name or its address. */
+  adapter?: string;
 }>;
 
 /** Torrents behind two functions: aria2c, and the reading of what a torrent holds. */

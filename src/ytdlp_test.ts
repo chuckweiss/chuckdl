@@ -144,6 +144,24 @@ Deno.test('one video from whatever is at the link, with the browser logins when 
   }
 });
 
+Deno.test('every connection is made from the address given, and from wherever Windows likes without one', () => {
+  const from = '192.168.0.69';
+  const bound = [
+    probeArgs(URL_OK, H265, from),
+    downloadArgs(URL_OK, 'dir', H265, VIDEO, from),
+    downloadArgs(URL_OK, 'dir', H265, GIF, from),
+  ];
+  for (const args of bound) {
+    const at = args.indexOf('--source-address');
+    assertEquals(args[at + 1], from);
+    // An option, so in front of the `--` that ends them.
+    assert(at !== -1 && at < args.indexOf('--'));
+  }
+  for (const args of [probeArgs(URL_OK, H265), downloadArgs(URL_OK, 'dir', H265, VIDEO)]) {
+    assertEquals(args.includes('--source-address'), false);
+  }
+});
+
 Deno.test('probeArgs prints JSON and puts the url last, behind --', () => {
   const args = probeArgs(URL_OK, H265);
 

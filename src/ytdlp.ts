@@ -1,6 +1,7 @@
 /** yt-dlp: metadata probes, downloads and self-update. */
 
 import type { MediaOptions, VideoInfo } from './types.ts';
+import { adapterAddress } from './adapter.ts';
 import type { DownloadLimits, SizeLimit } from './budget.ts';
 import { MINUTE } from './format.ts';
 import { isLocalLink, isRecord, parseHttpUrl, positive, text } from './narrow.ts';
@@ -142,20 +143,27 @@ export const selectionArgs = (options: MediaOptions, wanted: Wanted): string[] =
  * One video from whatever is at the link, with the browser's logins when configured. No list
  * of extractors is given, so yt-dlp uses them all: a site it knows by name, and failing that
  * its catch-all, which takes a video file at the address itself or a player in the page there.
+ * With `from`, an address of this PC, every connection is made from it, and so leaves by the
+ * adapter that has it. Seen on 2026-12-22 for both of yt-dlp's HTTP clients: bound to the
+ * address of one of two adapters, each connected from that one.
  */
-const siteArgs = (options: MediaOptions): string[] => [
+const siteArgs = (options: MediaOptions, from?: string): string[] => [
   '--extractor-args',
   'generic:impersonate',
   '--no-playlist',
   '--playlist-items',
   '1',
   ...(options.cookiesFromBrowser ? ['--cookies-from-browser', options.cookiesFromBrowser] : []),
+  ...(from === undefined ? [] : ['--source-address', from]),
 ];
 
-/** Pure. Arguments that print one video's metadata as JSON and download nothing. */
-export const probeArgs = (url: string, options: MediaOptions): string[] => [
+/**
+ * Pure. Arguments that print one video's metadata as JSON and download nothing. `from` is the
+ * address of this PC to connect from, when downloads are tied to an adapter.
+ */
+export const probeArgs = (url: string, options: MediaOptions, from?: string): string[] => [
   ...BASE_ARGS,
-  ...siteArgs(options),
+  ...siteArgs(options, from),
   '-j',
   ...urlArgs(url),
 ];
@@ -166,10 +174,11 @@ export const downloadArgs = (
   dir: string,
   options: MediaOptions,
   wanted: Wanted,
+  from?: string,
 ): string[] => [
   ...BASE_ARGS,
   ...selectionArgs(options, wanted),
-  ...siteArgs(options),
+  ...siteArgs(options, from),
   '--merge-output-format',
   'mp4',
   '--restrict-filenames',
@@ -251,11 +260,21 @@ export const parseDownloadOutput = (url: string, stdout: string): string => {
   return path;
 };
 
+/**
+ * The address of this PC yt-dlp connects from, when downloads are tied to an adapter. Looked
+ * up before every run and never kept: an adapter's address changes, and one that has dropped
+ * must stop the next download rather than be remembered as it was.
+ */
+const sourceOf = ({ adapter }: MediaOptions): string | undefined =>
+  adapter === undefined
+    ? undefined
+    : adapterAddress(adapter, Deno.networkInterfaces(), 'Downloads');
+
 /** Metadata only (`yt-dlp -j`). Downloads nothing. */
 export const probe = async (url: string, options: MediaOptions): Promise<VideoInfo> =>
   await byAddress(parseProbeOutput(
     url,
-    await run(YT_DLP, probeArgs(url, options), { timeoutMs: PROBE_TIMEOUT }),
+    await run(YT_DLP, probeArgs(url, options, sourceOf(options)), { timeoutMs: PROBE_TIMEOUT }),
   ));
 
 /** Downloads `url` into `dir` and resolves to the downloaded file's path. */
@@ -267,7 +286,9 @@ export const download = async (
 ): Promise<string> =>
   parseDownloadOutput(
     url,
-    await run(YT_DLP, downloadArgs(url, dir, options, wanted), { timeoutMs: DOWNLOAD_TIMEOUT }),
+    await run(YT_DLP, downloadArgs(url, dir, options, wanted, sourceOf(options)), {
+      timeoutMs: DOWNLOAD_TIMEOUT,
+    }),
   );
 
 /** Updates yt-dlp in place (`yt-dlp -U`) and resolves to its one-line summary. */
